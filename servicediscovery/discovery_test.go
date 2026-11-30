@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -36,21 +37,6 @@ func (m *MockProducer) Close() error {
 	return nil
 }
 
-// MockConsumer satisfies the kafka.Consumer interface (subset used by Discovery).
-type MockConsumer struct{}
-
-func (m *MockConsumer) Subscribe(ctx context.Context, topic string, handler kafka.Handler, opts *kafka.SubscribeOptions) error {
-	return nil
-}
-
-func (m *MockConsumer) SubscribeMultiple(ctx context.Context, topics []string, handler kafka.Handler, opts *kafka.SubscribeOptions) error {
-	return nil
-}
-
-func (m *MockConsumer) Close() error {
-	return nil
-}
-
 // helper to create a testable Discovery instance without connecting to real Kafka
 func createTestDiscovery() (*Discovery, *MockProducer) {
 	dcfg := Config{
@@ -80,8 +66,6 @@ func createTestDiscovery() (*Discovery, *MockProducer) {
 
 	mockProd := &MockProducer{}
 	d.producer = mockProd
-	d.consumer = &MockConsumer{}
-	d.ctx = context.Background() // Simulate started state for context-aware methods
 
 	return d, mockProd
 }
@@ -227,6 +211,7 @@ func TestNew_Validation(t *testing.T) {
 
 	invalid := valid
 	invalid.Topic = ""
+	invalid.InitialOffset = "invalid"
 	invalid.KeepAliveInterval = 0
 	invalid.ExpiryMultiplier = 0
 	invalid.SweepInterval = 0
@@ -240,6 +225,7 @@ func TestNew_Validation(t *testing.T) {
 	msg := err.Error()
 	for _, expected := range []string{
 		"topic is required",
+		`invalid discovery initial offset: "invalid"`,
 		"keep-alive interval must be greater than zero",
 		"expiry multiplier must be at least 1",
 		"sweep interval must be greater than zero",
@@ -257,6 +243,7 @@ func TestNew_ValidConfig(t *testing.T) {
 		ServiceType:       "svc-a",
 		PrivateEndpoint:   "10.0.0.1:8080",
 		PublicEndpoint:    "svc-a.example.com:443",
+		InstanceID:        42,
 		KeepAliveInterval: 10 * time.Second,
 		ExpiryMultiplier:  2,
 		SweepInterval:     5 * time.Second,
@@ -267,13 +254,21 @@ func TestNew_ValidConfig(t *testing.T) {
 		t.Skip("build metadata does not expose version/commit; skipping New success-path test")
 	}
 
-	d, err := New(cfg, kafka.Config{}, nil)
+	consumer := kafka.DefaultConsumerConfig()
+	consumer.GroupID = "shared-inventory-group"
+	d, err := New(cfg, KafkaConfig{Consumer: consumer}, nil)
 	if err != nil {
 		t.Fatalf("expected New to succeed, got: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = d.Stop(context.Background())
 	})
+	if got := d.kcfg.Consumer.GroupID; got != "svc-a-discovery-42" {
+		t.Errorf("discovery group = %q, want svc-a-discovery-42", got)
+	}
+	if got := d.kcfg.Consumer.InitialOffset; got != "newest" {
+		t.Errorf("discovery initial offset = %q, want newest", got)
+	}
 }
 
 func TestNew_Singleton(t *testing.T) {
@@ -292,13 +287,13 @@ func TestNew_Singleton(t *testing.T) {
 		Ordering:          OrderingLastSeen,
 	}
 
-	first, err := New(cfg, kafka.Config{}, nil)
+	first, err := New(cfg, KafkaConfig{}, nil)
 	if err != nil {
 		t.Fatalf("expected first New call to succeed, got: %v", err)
 	}
 	defer func() { _ = first.Stop(context.Background()) }()
 
-	_, err = New(cfg, kafka.Config{}, nil)
+	_, err = New(cfg, KafkaConfig{}, nil)
 	if !errors.Is(err, ErrSingletonAlreadyCreated) {
 		t.Fatalf("expected ErrSingletonAlreadyCreated, got: %v", err)
 	}
@@ -307,9 +302,35 @@ func TestNew_Singleton(t *testing.T) {
 		t.Fatalf("expected first instance to stop cleanly, got: %v", err)
 	}
 
-	second, err := New(cfg, kafka.Config{}, nil)
+	cfg.InitialOffset = "oldest"
+	second, err := New(cfg, KafkaConfig{}, nil)
 	if err != nil {
 		t.Fatalf("expected New to succeed after Stop, got: %v", err)
 	}
-	_ = second.Stop(context.Background())
+	t.Cleanup(func() { _ = second.Stop(context.Background()) })
+	if got := second.kcfg.Consumer.InitialOffset; got != "oldest" {
+		t.Errorf("discovery initial offset = %q, want oldest", got)
+	}
+}
+
+func TestDiscovery_StartRejectsInvalidSubscription(t *testing.T) {
+	d, _ := createTestDiscovery()
+	d.producer = nil
+	d.log = slog.Default()
+	d.dcfg.Topic = "invalid topic"
+	d.kcfg = KafkaConfig{
+		Broker:   kafka.DefaultBrokerConfig(),
+		Producer: kafka.DefaultProducerConfig(),
+		Consumer: kafka.DefaultConsumerConfig(),
+	}
+	d.kcfg.Broker.Brokers = []string{"127.0.0.1:1"}
+	d.kcfg.Consumer.GroupID = "svc-a-discovery-42"
+
+	err := d.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "invalid topic") {
+		t.Fatalf("Start error = %v, want invalid topic error", err)
+	}
+	if err := d.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop after failed Start: %v", err)
+	}
 }

@@ -19,7 +19,7 @@ go get github.com/routerarchitects/ow-common-mods/servicediscovery
 
 ### 1. Configuration
 
-The module uses environment variables. Ensure your configuration struct embeds or loads the necessary values.
+Requires Go 1.26.11 or newer. Load `servicediscovery.Config` and `servicediscovery.KafkaConfig` in the application. The latter contains Kafka v0.2.0's typed broker, producer, and consumer configurations.
 
 ### 2. Initialization
 
@@ -33,40 +33,33 @@ import (
 	"time"
 
 	"github.com/caarlos0/env/v11"
-	"github.com/routerarchitects/ra-common-mods/kafka"
 	sd "github.com/routerarchitects/ow-common-mods/servicediscovery"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// 1. Load Config
-	var dcfg sd.Config
-	if err := env.Parse(&dcfg); err != nil {
+	var cfg struct {
+		Discovery sd.Config
+		Kafka     sd.KafkaConfig
+	}
+	if err := env.Parse(&cfg); err != nil {
 		panic(err)
 	}
 
-	// 2. Setup Kafka Config (Standard ra-common-mods/kafka)
-	kcfg := kafka.Config{
-		Brokers: []string{"localhost:9092"},
-		// ... other kafka settings
-	}
-
-	// 3. Create Discovery agent
-	discovery, err := sd.New(dcfg, kcfg, logger)
+	discovery, err := sd.New(cfg.Discovery, cfg.Kafka, logger)
 	if err != nil {
 		panic(err)
 	}
 
-	// 4. Start Discovery (Background)
 	ctx := context.Background()
 	if err := discovery.Start(ctx); err != nil {
 		panic(err)
 	}
 	defer discovery.Stop(ctx)
 
-	// 5. Lookup one service instance (selected by configured ordering strategy)
 	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
 	for range ticker.C {
 		inst := discovery.Store().GetServiceInstances("payment-service")
 		if inst != nil {
@@ -81,10 +74,11 @@ func main() {
 | Variable | Description | Default | Required |
 |----------|-------------|---------|:--------:|
 | `DISCOVERY_TOPIC` | Kafka topic used for discovery events. | - | **Yes** |
+| `DISCOVERY_INITIAL_OFFSET` | Where a discovery group starts when it has no committed offsets. Set to `oldest` to replay retained events. | `newest` | No |
 | `SERVICE_TYPE` | Name of the service (e.g., `auth-service`). | - | **Yes** |
-| `SYSTEM_URI_PRIVATE` | Internal address (`ip:port`) reachable by other services. | - | **Yes** |
+| `SYSTEM_URI_PRIVATE` | Internal address (`ip:port`) reachable by other services and unique to this replica. | - | **Yes** |
 | `SYSTEM_URI_PUBLIC` | External address (`ip:port`) reachable by clients. | - | **Yes** |
-| `SYSTEM_INSTANCE_ID` | Stable ID (int64). Generated randomly if omitted. | - | No |
+| `SYSTEM_INSTANCE_ID` | Stable ID (int64) unique to this replica. Generated randomly if omitted. | - | No |
 | `SYSTEM_INSTANCE_KEY` | Stable secret key. Generated randomly if omitted. | - | No |
 | `DISCOVERY_KEEPALIVE_INTERVAL` | Heartbeat frequency. | `10s` | No |
 | `DISCOVERY_EXPIRY_MULTIPLIER` | Multiplier for timeout calculation (`Interval * Multiplier`). | `2` | No |
@@ -92,6 +86,8 @@ func main() {
 | `DISCOVERY_ORDERING` | Strategy for list ordering: `last-seen`, `round-robin`, `latest-version`, `none`. | `last-seen` | No |
 
 `version` is populated from `buildinfo` (`version` + `commit hash` when available, otherwise commit hash).
+
+Set `KAFKA_BROKERS` to a comma-separated broker list. `KAFKA_CLIENT_ID`, `KAFKA_AUTH_*`, `KAFKA_PRODUCER_*`, and `KAFKA_CONSUMER_*` configure broker identity, authentication, and Kafka tuning. Discovery derives its group ID as `<SERVICE_TYPE>-discovery-<instance ID>` and uses `DISCOVERY_INITIAL_OFFSET` for the group's initial offset. Applications migrating an explicit discovery offset should move that value from `KAFKA_CONSUMER_INITIAL_OFFSET` to `DISCOVERY_INITIAL_OFFSET`.
 
 ## Ordering Strategies
 

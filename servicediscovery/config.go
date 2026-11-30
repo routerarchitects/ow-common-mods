@@ -2,6 +2,8 @@ package servicediscovery
 
 import (
 	"time"
+
+	"github.com/routerarchitects/ra-common-mods/kafka"
 )
 
 // OrderingStrategy controls how instances are ordered in GetServiceInstances.
@@ -18,6 +20,8 @@ const (
 type Config struct {
 	// Topic is the Kafka topic name used for broadcasting and consuming service discovery messages.
 	Topic string `env:"DISCOVERY_TOPIC,required"`
+	// InitialOffset selects where a new discovery group starts. The default skips retained events.
+	InitialOffset string `env:"DISCOVERY_INITIAL_OFFSET" envDefault:"newest"`
 
 	// ServiceType is the name of the service (e.g., "auth-service", "payment-service").
 	ServiceType string `env:"SERVICE_TYPE,required"`
@@ -43,4 +47,12 @@ type Config struct {
 
 	// Ordering defines the strategy for sorting service instances when identifying the "best" instance.
 	Ordering OrderingStrategy `env:"DISCOVERY_ORDERING" envDefault:"last-seen"`
+}
+
+// KafkaConfig holds the broker, producer, and consumer settings used by discovery.
+// Discovery sets the consumer's group ID and initial offset from its own configuration.
+type KafkaConfig struct {
+	Broker   kafka.BrokerConfig
+	Producer kafka.ProducerConfig `envPrefix:"KAFKA_PRODUCER_"`
+	Consumer kafka.ConsumerConfig `envPrefix:"KAFKA_CONSUMER_"`
 }

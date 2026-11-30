@@ -18,26 +18,23 @@ import (
 	"github.com/routerarchitects/ra-common-mods/kafka"
 )
 
-var log *slog.Logger
-
 var ErrSingletonAlreadyCreated = errors.New("discovery instance already created")
 
 // Discovery manages consuming and publishing discovery events.
 type Discovery struct {
 	dcfg Config
-	kcfg kafka.Config
+	kcfg KafkaConfig
+	log  *slog.Logger
 
 	self Instance
 
 	store *store
 
-	producer kafka.Producer
-	consumer kafka.Consumer
-
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	wg sync.WaitGroup
+	lifecycleMu sync.RWMutex
+	producer    kafka.Producer
+	consumer    kafka.Consumer
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 }
 
 var (
@@ -45,7 +42,7 @@ var (
 	singleton   *Discovery
 )
 
-func New(dcfg Config, kcfg kafka.Config, logger *slog.Logger) (*Discovery, error) {
+func New(dcfg Config, kcfg KafkaConfig, logger *slog.Logger) (*Discovery, error) {
 	singletonMu.Lock()
 	defer singletonMu.Unlock()
 
@@ -79,16 +76,18 @@ func New(dcfg Config, kcfg kafka.Config, logger *slog.Logger) (*Discovery, error
 		LastSeenUTC:     time.Now().UTC(),
 	}
 
-	if kcfg.Consumer.GroupID == "" {
-		kcfg.Consumer.GroupID = fmt.Sprintf("%s-discovery-%d", dcfg.ServiceType, id)
+	kcfg.Consumer.GroupID = fmt.Sprintf("%s-discovery-%d", dcfg.ServiceType, id)
+	kcfg.Consumer.InitialOffset = dcfg.InitialOffset
+	if kcfg.Consumer.InitialOffset == "" {
+		kcfg.Consumer.InitialOffset = "newest"
 	}
 
 	st := newStore(self.PrivateEndPoint, self.ID, dcfg.Ordering)
-	log = logger
 
 	singleton = &Discovery{
 		dcfg:  dcfg,
 		kcfg:  kcfg,
+		log:   logger,
 		self:  self,
 		store: st,
 	}
@@ -113,6 +112,11 @@ func validateConfig(cfg Config) error {
 
 	if strings.TrimSpace(cfg.Topic) == "" {
 		errs = append(errs, errors.New("topic is required"))
+	}
+	switch cfg.InitialOffset {
+	case "", "newest", "oldest":
+	default:
+		errs = append(errs, fmt.Errorf("invalid discovery initial offset: %q", cfg.InitialOffset))
 	}
 	if strings.TrimSpace(cfg.ServiceType) == "" {
 		errs = append(errs, errors.New("service type is required"))
@@ -153,43 +157,43 @@ func (d *Discovery) Self() Instance { return d.self }
 
 // Start starts the consumer, publisher and expiry sweeper.
 func (d *Discovery) Start(parent context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+
 	if parent == nil {
 		parent = context.Background()
 	}
-	if d.ctx != nil {
+	if d.cancel != nil {
 		return errors.New("discovery already started")
 	}
 
-	prod, err := kafka.NewProducer(d.kcfg)
+	cons, err := kafka.NewConsumer(d.kcfg.Broker, d.kcfg.Consumer, d.log)
 	if err != nil {
 		return err
 	}
-	cons, err := kafka.NewConsumer(d.kcfg, log)
-	if err != nil {
-		_ = prod.Close()
-		return err
+	if err := cons.Subscribe(kafka.Subscription{
+		Topic:       d.dcfg.Topic,
+		Handler:     d.handleMessage,
+		RetryPolicy: kafka.DefaultRetryPolicy(),
+	}); err != nil {
+		return errors.Join(err, cons.Close())
 	}
+	prod, err := kafka.NewProducer(d.kcfg.Broker, d.kcfg.Producer)
+	if err != nil {
+		return errors.Join(err, cons.Close())
+	}
+	ctx, cancel := context.WithCancel(parent)
 	d.producer = prod
 	d.consumer = cons
-	d.ctx, d.cancel = context.WithCancel(parent)
+	d.cancel = cancel
 
-	// Start consumer loop.
 	d.wg.Go(func() {
-		err := d.consumer.Subscribe(d.ctx, d.dcfg.Topic, d.handleMessage, nil)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			log.Error("discovery consumer exited", "error", err)
+		if err := cons.Run(ctx); err != nil && ctx.Err() == nil {
+			d.log.Error("discovery consumer exited", "error", err)
 		}
 	})
-
-	// Start publisher loop.
-	d.wg.Go(func() {
-		d.publisherLoop(d.ctx)
-	})
-
-	// Start sweeper.
-	d.wg.Go(func() {
-		d.sweeperLoop(d.ctx)
-	})
+	d.wg.Go(func() { d.publisherLoop(ctx) })
+	d.wg.Go(func() { d.sweeperLoop(ctx) })
 
 	return nil
 }
@@ -202,25 +206,18 @@ func (d *Discovery) GetInstances() *Discovery {
 
 // Stop stops all loops and publishes a best-effort leave.
 func (d *Discovery) Stop(ctx context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	defer d.releaseSingleton()
-	if d.ctx == nil {
+	if d.cancel == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	var err error
-
-	// Close consumer to unblock subscribe loops and then wait for goroutines.
-	if d.consumer != nil {
-		err = errors.Join(err, d.consumer.Close())
-		d.consumer = nil
-	}
-
-	// Stop loops.
 	d.cancel()
-	// Wait for remaining goroutines.
+	err := d.consumer.Close()
 	d.wg.Wait()
 
 	// Best-effort leave publish.
@@ -228,13 +225,9 @@ func (d *Discovery) Stop(ctx context.Context) error {
 	err = errors.Join(err, d.publish(leaveCtx, EventLeave))
 	cancel()
 
-	// Close producer after leave has been published and loops have stopped.
-	if d.producer != nil {
-		err = errors.Join(err, d.producer.Close())
-		d.producer = nil
-	}
-
-	d.ctx = nil
+	err = errors.Join(err, d.producer.Close())
+	d.consumer = nil
+	d.producer = nil
 	d.cancel = nil
 	return err
 }
@@ -355,6 +348,9 @@ var ErrNotStarted = errors.New("discovery not started")
 
 // PublishNow publishes a discovery event immediately. Useful for diagnostics.
 func (d *Discovery) PublishNow(ctx context.Context, event EventType) error {
+	d.lifecycleMu.RLock()
+	defer d.lifecycleMu.RUnlock()
+
 	if d.producer == nil {
 		return ErrNotStarted
 	}

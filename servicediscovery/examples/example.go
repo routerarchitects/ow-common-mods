@@ -10,13 +10,12 @@ import (
 
 	"github.com/caarlos0/env/v11"
 	"github.com/routerarchitects/ow-common-mods/servicediscovery"
-	"github.com/routerarchitects/ra-common-mods/kafka"
 	ra_logger "github.com/routerarchitects/ra-common-mods/logger"
 )
 
 type Config struct {
 	Log       ra_logger.Config
-	Kafka     kafka.Config
+	Kafka     servicediscovery.KafkaConfig
 	Discovery servicediscovery.Config
 }
 
