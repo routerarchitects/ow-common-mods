@@ -108,6 +108,7 @@ func New(dcfg Config, kcfg KafkaConfig, logger *slog.Logger) (*Discovery, error)
 	}
 	singleton.log.Info("discovery configured",
 		"initial_offset", kcfg.Consumer.InitialOffset, "partitioner", kcfg.Producer.Partitioner,
+		"required_acks", kcfg.Producer.RequiredAcks, "producer_idempotent", kcfg.Producer.Idempotent,
 		"keep_alive_interval", dcfg.KeepAliveInterval, "expires_after", dcfg.expiry(),
 		"sweep_interval", dcfg.SweepInterval, "ordering", dcfg.Ordering)
 

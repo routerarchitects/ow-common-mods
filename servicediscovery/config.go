@@ -59,8 +59,29 @@ type Config struct {
 // Discovery sets the consumer's group and initial offset and requires an acknowledged hash producer.
 type KafkaConfig struct {
 	Broker   kafka.BrokerConfig
-	Producer kafka.ProducerConfig `envPrefix:"KAFKA_PRODUCER_"`
+	Producer ProducerConfig       `envPrefix:"KAFKA_PRODUCER_"`
 	Consumer kafka.ConsumerConfig `envPrefix:"KAFKA_CONSUMER_"`
+}
+
+// ProducerConfig uses leader acknowledgement and disables idempotency by default.
+// Its fields match kafka.ProducerConfig so Start can pass the settings to Kafka.
+type ProducerConfig struct {
+	MaxMessageBytes int           `json:"max_message_bytes" yaml:"max_message_bytes" env:"MAX_MESSAGE_BYTES" envDefault:"1000000"`
+	RequiredAcks    int16         `json:"required_acks" yaml:"required_acks" env:"REQUIRED_ACKS" envDefault:"1"`
+	Timeout         time.Duration `json:"timeout" yaml:"timeout" env:"TIMEOUT" envDefault:"10s"`
+	Compression     string        `json:"compression" yaml:"compression" env:"COMPRESSION" envDefault:"snappy"`
+	Partitioner     string        `json:"partitioner" yaml:"partitioner" env:"PARTITIONER" envDefault:"hash"`
+	Idempotent      bool          `json:"idempotent" yaml:"idempotent" env:"IDEMPOTENT" envDefault:"false"`
+	MaxRetries      int           `json:"max_retries" yaml:"max_retries" env:"MAX_RETRIES" envDefault:"3"`
+	RetryBackoff    time.Duration `json:"retry_backoff" yaml:"retry_backoff" env:"RETRY_BACKOFF" envDefault:"100ms"`
+}
+
+// DefaultProducerConfig returns discovery's defaults for programmatic configuration.
+func DefaultProducerConfig() ProducerConfig {
+	cfg := kafka.DefaultProducerConfig()
+	cfg.RequiredAcks = 1
+	cfg.Idempotent = false
+	return ProducerConfig(cfg)
 }
 
 var kafkaTopicName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)
@@ -137,6 +158,8 @@ func validateKafkaConfig(cfg KafkaConfig) error {
 	}
 	if cfg.Producer.RequiredAcks != -1 && cfg.Producer.RequiredAcks != 1 {
 		errs = append(errs, errors.New("discovery requires Kafka producer acknowledgments (-1 or 1)"))
+	} else if cfg.Producer.RequiredAcks == 1 && cfg.Producer.Idempotent {
+		errs = append(errs, errors.New("discovery requires producer idempotency disabled with leader acknowledgment"))
 	}
 	return errors.Join(errs...)
 }

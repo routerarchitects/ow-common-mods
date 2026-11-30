@@ -19,7 +19,7 @@ import (
 func testKafkaConfig() KafkaConfig {
 	cfg := KafkaConfig{
 		Broker:   kafka.DefaultBrokerConfig(),
-		Producer: kafka.DefaultProducerConfig(),
+		Producer: DefaultProducerConfig(),
 		Consumer: kafka.DefaultConsumerConfig(),
 	}
 	cfg.Broker.Brokers = []string{"127.0.0.1:1"}
@@ -353,5 +353,29 @@ func TestDiscoveryValidationRejectsUnsafeConfiguration(t *testing.T) {
 	cfg.Producer.RequiredAcks = 0
 	if err := validateKafkaConfig(cfg); err == nil || !strings.Contains(err.Error(), "hash") || !strings.Contains(err.Error(), "acknowledgments") {
 		t.Fatalf("unexpected Kafka validation error: %v", err)
+	}
+}
+
+func TestDiscoveryProducerAcknowledgementModes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		acks       int16
+		idempotent bool
+		wantError  bool
+	}{
+		{name: "leader acknowledgement", acks: 1},
+		{name: "all in-sync replicas", acks: -1},
+		{name: "all in-sync replicas and idempotency", acks: -1, idempotent: true},
+		{name: "leader acknowledgement with idempotency", acks: 1, idempotent: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testKafkaConfig()
+			cfg.Producer.RequiredAcks = tc.acks
+			cfg.Producer.Idempotent = tc.idempotent
+			err := validateKafkaConfig(cfg)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("validateKafkaConfig returned %v, expected error = %t", err, tc.wantError)
+			}
+		})
 	}
 }

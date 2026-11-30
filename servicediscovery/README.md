@@ -49,10 +49,11 @@ Set `KAFKA_BROKERS` to a comma-separated broker list. Broker client ID and authe
 
 ## Migrating to Kafka v0.2.0
 
-- Replace `kafka.Config` in callers with `servicediscovery.KafkaConfig`, which embeds the typed broker, producer, and consumer settings as fields. Use Kafka's default config constructors when configuring those settings programmatically.
+- Replace `kafka.Config` in callers with `servicediscovery.KafkaConfig`. For programmatic configuration, use `servicediscovery.DefaultProducerConfig()` with Kafka's default broker and consumer config constructors.
 - Discovery owns the group ID `<SERVICE_TYPE>-discovery-<instance ID>`. Each replica needs a distinct private endpoint and, if configured explicitly, a distinct instance ID. Keep discovery groups separate from shared inventory groups.
 - Move any explicit `KAFKA_CONSUMER_INITIAL_OFFSET` setting for discovery to `DISCOVERY_INITIAL_OFFSET`. New groups default to `newest`. A reused group continues from its committed offsets.
-- The discovery producer requires `KAFKA_PRODUCER_PARTITIONER=hash` and acknowledged publishes with `KAFKA_PRODUCER_REQUIRED_ACKS=-1` or `1`. The private endpoint remains the Kafka record key so an instance's join, keep-alive, and leave are ordered in the same partition. Keep the topic's partition count stable during a rollout to avoid remapping active keys.
+- Discovery defaults to `KAFKA_PRODUCER_REQUIRED_ACKS=1` and `KAFKA_PRODUCER_IDEMPOTENT=false`. Leader acknowledgement is sufficient because keep-alives restore registration after a lost announcement and stale instances expire if a leave is lost. Deployments that need stronger durability can set `KAFKA_PRODUCER_REQUIRED_ACKS=-1` to wait for all in-sync replicas and can also enable idempotency in that mode. Leader acknowledgement requires idempotency disabled.
+- `KAFKA_PRODUCER_PARTITIONER=hash` is required. The private endpoint remains the Kafka record key, and discovery serializes its writes so an instance's join, keep-alive, and leave stay ordered within the same partition. Keep the topic's partition count stable during a rollout to avoid remapping active keys.
 - Advertise endpoints without credentials, query strings, or fragments. Discovery validates the topic name, endpoints, and registry expiry settings before connecting to Kafka.
 
 ## Ordering Strategies

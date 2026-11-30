@@ -61,7 +61,7 @@ func (d *Discovery) start(parent context.Context, newConsumer consumerFactory, n
 	if err := ctx.Err(); err != nil {
 		return d.failStart(ctx, cancel, "startup", err, consumer)
 	}
-	producer, err := newProducer(d.kcfg.Broker, d.kcfg.Producer)
+	producer, err := newProducer(d.kcfg.Broker, kafka.ProducerConfig(d.kcfg.Producer))
 	if err != nil {
 		return d.failStart(ctx, cancel, "producer_initialization", err, consumer)
 	}

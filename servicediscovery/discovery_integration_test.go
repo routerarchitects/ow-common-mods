@@ -51,7 +51,7 @@ func TestDiscoveryAcrossKafkaPartitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = admin.DeleteTopic(topic) })
-	producer, err := kafka.NewProducer(cfg.Broker, cfg.Producer)
+	producer, err := kafka.NewProducer(cfg.Broker, kafka.ProducerConfig(cfg.Producer))
 	if err != nil {
 		t.Fatal(err)
 	}
