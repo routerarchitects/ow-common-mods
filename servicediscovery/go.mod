@@ -3,12 +3,12 @@ module github.com/routerarchitects/ow-common-mods/servicediscovery
 go 1.26.11
 
 require (
+	github.com/IBM/sarama v1.62.0
 	github.com/routerarchitects/ra-common-mods/buildinfo v0.1.0
 	github.com/routerarchitects/ra-common-mods/kafka v0.2.0
 )
 
 require (
-	github.com/IBM/sarama v1.62.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect

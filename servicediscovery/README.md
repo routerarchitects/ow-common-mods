@@ -17,57 +17,15 @@ go get github.com/routerarchitects/ow-common-mods/servicediscovery
 
 ## Usage
 
-### 1. Configuration
+Use Go 1.26.11 or newer. Load `servicediscovery.Config` and `servicediscovery.KafkaConfig` in the application, then pass them to `New`. The [runnable example](examples/example.go) loads configuration from the environment, watches discovery health, and shuts down on a signal or terminal failure.
 
-Requires Go 1.26.11 or newer. Load `servicediscovery.Config` and `servicediscovery.KafkaConfig` in the application. The latter contains Kafka v0.2.0's typed broker, producer, and consumer configurations.
+## Health and recovery
 
-### 2. Initialization
-
-```go
-package main
-
-import (
-	"context"
-	"log/slog"
-	"os"
-	"time"
-
-	"github.com/caarlos0/env/v11"
-	sd "github.com/routerarchitects/ow-common-mods/servicediscovery"
-)
-
-func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-
-	var cfg struct {
-		Discovery sd.Config
-		Kafka     sd.KafkaConfig
-	}
-	if err := env.Parse(&cfg); err != nil {
-		panic(err)
-	}
-
-	discovery, err := sd.New(cfg.Discovery, cfg.Kafka, logger)
-	if err != nil {
-		panic(err)
-	}
-
-	ctx := context.Background()
-	if err := discovery.Start(ctx); err != nil {
-		panic(err)
-	}
-	defer discovery.Stop(ctx)
-
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		inst := discovery.Store().GetServiceInstances("payment-service")
-		if inst != nil {
-			logger.Info("Selected service", "id", inst.ID, "endpoint", inst.PrivateEndPoint)
-		}
-	}
-}
-```
+- `Start(ctx)` initializes the Kafka clients and launches the discovery loops. Use `Health().Ready` for application readiness. It requires an active consumer assignment and a recent acknowledged join or heartbeat, with no subsequent publish error. Peers become discoverable as their join or keep-alive events arrive.
+- Discovery retries a failed join at the heartbeat interval. Heartbeat failures make discovery unready until publishing succeeds again. Kafka handles transient consumer failures and rebalances, while the registry continues to expire stale peers.
+- A terminal consumer exit makes discovery unready, stops announcements, clears the registry, and attempts to publish leave before closing the producer. Watch `Done()` for completed cleanup and use `Health().Failure` for the operation, safe error code, and timestamp. After `Done()`, an application can create a fresh discovery instance or let its supervisor restart the process.
+- Canceling the parent context or calling `Stop(ctx)` initiates the same graceful cleanup. The shutdown context bounds how long the caller waits. An in-flight synchronous Kafka send can continue until its transport and retry budget expires, so configure those timeouts to fit the application's shutdown window.
+- The module adds service type, instance ID, topic, and consumer group to its operational logs. Join, leave, and lifecycle transitions are logged at Info, heartbeat and expiry details at Debug, recoverable publishing and cleanup errors at Warn, and terminal failures at Error. Use the safe health diagnostics for monitoring and shared logs.
 
 ## Environment Variables
 
@@ -76,10 +34,10 @@ func main() {
 | `DISCOVERY_TOPIC` | Kafka topic used for discovery events. | - | **Yes** |
 | `DISCOVERY_INITIAL_OFFSET` | Where a discovery group starts when it has no committed offsets. Set to `oldest` to replay retained events. | `newest` | No |
 | `SERVICE_TYPE` | Name of the service (e.g., `auth-service`). | - | **Yes** |
-| `SYSTEM_URI_PRIVATE` | Internal address (`ip:port`) reachable by other services and unique to this replica. | - | **Yes** |
-| `SYSTEM_URI_PUBLIC` | External address (`ip:port`) reachable by clients. | - | **Yes** |
+| `SYSTEM_URI_PRIVATE` | Internal `host:port` or HTTP(S) URL reachable by other services and unique to this replica. | - | **Yes** |
+| `SYSTEM_URI_PUBLIC` | External `host:port` or HTTP(S) URL reachable by clients. | - | **Yes** |
 | `SYSTEM_INSTANCE_ID` | Stable ID (int64) unique to this replica. Generated randomly if omitted. | - | No |
-| `SYSTEM_INSTANCE_KEY` | Stable secret key. Generated randomly if omitted. | - | No |
+| `SYSTEM_INSTANCE_KEY` | Stable secret key. Defaults to the SHA-256 digest of the public endpoint. | - | No |
 | `DISCOVERY_KEEPALIVE_INTERVAL` | Heartbeat frequency. | `10s` | No |
 | `DISCOVERY_EXPIRY_MULTIPLIER` | Multiplier for timeout calculation (`Interval * Multiplier`). | `2` | No |
 | `DISCOVERY_SWEEP_INTERVAL` | How often to sweep for expired instances. | `5s` | No |
@@ -87,7 +45,15 @@ func main() {
 
 `version` is populated from `buildinfo` (`version` + `commit hash` when available, otherwise commit hash).
 
-Set `KAFKA_BROKERS` to a comma-separated broker list. `KAFKA_CLIENT_ID`, `KAFKA_AUTH_*`, `KAFKA_PRODUCER_*`, and `KAFKA_CONSUMER_*` configure broker identity, authentication, and Kafka tuning. Discovery derives its group ID as `<SERVICE_TYPE>-discovery-<instance ID>` and uses `DISCOVERY_INITIAL_OFFSET` for the group's initial offset. Applications migrating an explicit discovery offset should move that value from `KAFKA_CONSUMER_INITIAL_OFFSET` to `DISCOVERY_INITIAL_OFFSET`.
+Set `KAFKA_BROKERS` to a comma-separated broker list. Broker client ID and authentication use `KAFKA_CLIENT_ID` and `KAFKA_AUTH_*`. Producer and consumer tuning use `KAFKA_PRODUCER_*` and `KAFKA_CONSUMER_*`. [Kafka configuration](https://github.com/routerarchitects/ra-common-mods/blob/kafka/v0.2.0/kafka/config.go)
+
+## Migrating to Kafka v0.2.0
+
+- Replace `kafka.Config` in callers with `servicediscovery.KafkaConfig`, which embeds the typed broker, producer, and consumer settings as fields. Use Kafka's default config constructors when configuring those settings programmatically.
+- Discovery owns the group ID `<SERVICE_TYPE>-discovery-<instance ID>`. Each replica needs a distinct private endpoint and, if configured explicitly, a distinct instance ID. Keep discovery groups separate from shared inventory groups.
+- Move any explicit `KAFKA_CONSUMER_INITIAL_OFFSET` setting for discovery to `DISCOVERY_INITIAL_OFFSET`. New groups default to `newest`. A reused group continues from its committed offsets.
+- The discovery producer requires `KAFKA_PRODUCER_PARTITIONER=hash` and acknowledged publishes with `KAFKA_PRODUCER_REQUIRED_ACKS=-1` or `1`. The private endpoint remains the Kafka record key so an instance's join, keep-alive, and leave are ordered in the same partition. Keep the topic's partition count stable during a rollout to avoid remapping active keys.
+- Advertise endpoints without credentials, query strings, or fragments. Discovery validates the topic name, endpoints, and registry expiry settings before connecting to Kafka.
 
 ## Ordering Strategies
 
@@ -109,6 +75,19 @@ Set `KAFKA_BROKERS` to a comma-separated broker list. `KAFKA_CLIENT_ID`, `KAFKA_
 
 ## Singleton Behavior
 
-- This module is singleton per process.
-- Calling `New(...)` more than once without stopping the existing instance returns `ErrSingletonAlreadyCreated`.
-- If `Start()` fails, applications are expected to treat that as a fatal startup error for the created singleton instance (do not create another instance as a retry strategy).
+A discovery instance runs once. `New` returns `ErrSingletonAlreadyCreated` while an instance owns the singleton. Shutdown or failed startup releases it after client cleanup, and `Done()` signals that a replacement can be created. Repeated or concurrent `Stop` calls wait for the same cleanup.
+
+## Tests
+
+Run the unit and race tests from the module directory.
+
+```bash
+go test -race -ldflags '-X github.com/routerarchitects/ra-common-mods/buildinfo.commitHash=discovery-test' ./...
+```
+
+Set `KAFKA_TEST_BROKERS` to run the integration test with a broker that permits test topic creation and deletion. It launches two discovery processes, publishes across three partitions, and verifies registration, leave, and expiry. [Local Kafka setup](https://github.com/routerarchitects/ra-common-mods/blob/kafka/v0.2.0/kafka/README.md#local-integration-testing)
+
+```bash
+KAFKA_TEST_BROKERS=localhost:19092 go test -race -tags integration \
+  -ldflags '-X github.com/routerarchitects/ra-common-mods/buildinfo.commitHash=discovery-test' ./...
+```

@@ -51,7 +51,11 @@ func createTestDiscovery() (*Discovery, *MockProducer) {
 	}
 
 	d := &Discovery{
-		dcfg: dcfg,
+		dcfg:   dcfg,
+		log:    slog.Default(),
+		status: Health{State: StateRunning},
+		runCtx: context.Background(),
+		done:   make(chan struct{}),
 		self: Instance{
 			ID:              dcfg.InstanceID,
 			Key:             dcfg.InstanceKey,
@@ -225,11 +229,11 @@ func TestNew_Validation(t *testing.T) {
 	msg := err.Error()
 	for _, expected := range []string{
 		"topic is required",
-		`invalid discovery initial offset: "invalid"`,
+		"invalid discovery initial offset",
 		"keep-alive interval must be greater than zero",
 		"expiry multiplier must be at least 1",
 		"sweep interval must be greater than zero",
-		`invalid ordering strategy: "bad-ordering"`,
+		"invalid ordering strategy",
 	} {
 		if !strings.Contains(msg, expected) {
 			t.Fatalf("expected error to contain %q, got: %s", expected, msg)
@@ -254,9 +258,10 @@ func TestNew_ValidConfig(t *testing.T) {
 		t.Skip("build metadata does not expose version/commit; skipping New success-path test")
 	}
 
-	consumer := kafka.DefaultConsumerConfig()
-	consumer.GroupID = "shared-inventory-group"
-	d, err := New(cfg, KafkaConfig{Consumer: consumer}, nil)
+	kcfg := testKafkaConfig()
+	kcfg.Consumer.GroupID = "shared-inventory-group"
+	kcfg.Producer.Partitioner = ""
+	d, err := New(cfg, kcfg, nil)
 	if err != nil {
 		t.Fatalf("expected New to succeed, got: %v", err)
 	}
@@ -268,6 +273,9 @@ func TestNew_ValidConfig(t *testing.T) {
 	}
 	if got := d.kcfg.Consumer.InitialOffset; got != "newest" {
 		t.Errorf("discovery initial offset = %q, want newest", got)
+	}
+	if got := d.kcfg.Producer.Partitioner; got != "hash" {
+		t.Errorf("discovery producer partitioner = %q, want hash", got)
 	}
 }
 
@@ -287,13 +295,13 @@ func TestNew_Singleton(t *testing.T) {
 		Ordering:          OrderingLastSeen,
 	}
 
-	first, err := New(cfg, KafkaConfig{}, nil)
+	first, err := New(cfg, testKafkaConfig(), nil)
 	if err != nil {
 		t.Fatalf("expected first New call to succeed, got: %v", err)
 	}
 	defer func() { _ = first.Stop(context.Background()) }()
 
-	_, err = New(cfg, KafkaConfig{}, nil)
+	_, err = New(cfg, testKafkaConfig(), nil)
 	if !errors.Is(err, ErrSingletonAlreadyCreated) {
 		t.Fatalf("expected ErrSingletonAlreadyCreated, got: %v", err)
 	}
@@ -303,7 +311,7 @@ func TestNew_Singleton(t *testing.T) {
 	}
 
 	cfg.InitialOffset = "oldest"
-	second, err := New(cfg, KafkaConfig{}, nil)
+	second, err := New(cfg, testKafkaConfig(), nil)
 	if err != nil {
 		t.Fatalf("expected New to succeed after Stop, got: %v", err)
 	}
@@ -311,20 +319,22 @@ func TestNew_Singleton(t *testing.T) {
 	if got := second.kcfg.Consumer.InitialOffset; got != "oldest" {
 		t.Errorf("discovery initial offset = %q, want oldest", got)
 	}
+	consumer := &lifecycleConsumer{exit: make(chan error, 1)}
+	if err := startWithClients(second, nil, consumer, &lifecycleProducer{}); err != nil {
+		t.Fatal(err)
+	}
+	consumer.exit <- errors.New("terminal consumer failure")
+	waitDone(t, second.Done())
+	third, err := New(cfg, testKafkaConfig(), nil)
+	if err != nil {
+		t.Fatalf("expected New to succeed after terminal cleanup, got: %v", err)
+	}
+	stopTestDiscovery(t, third)
 }
 
 func TestDiscovery_StartRejectsInvalidSubscription(t *testing.T) {
-	d, _ := createTestDiscovery()
-	d.producer = nil
-	d.log = slog.Default()
+	d := testLifecycle()
 	d.dcfg.Topic = "invalid topic"
-	d.kcfg = KafkaConfig{
-		Broker:   kafka.DefaultBrokerConfig(),
-		Producer: kafka.DefaultProducerConfig(),
-		Consumer: kafka.DefaultConsumerConfig(),
-	}
-	d.kcfg.Broker.Brokers = []string{"127.0.0.1:1"}
-	d.kcfg.Consumer.GroupID = "svc-a-discovery-42"
 
 	err := d.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "invalid topic") {
@@ -332,5 +342,8 @@ func TestDiscovery_StartRejectsInvalidSubscription(t *testing.T) {
 	}
 	if err := d.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop after failed Start: %v", err)
+	}
+	if health := d.Health(); health.Ready || health.State != StateFailed || health.Failure == nil || health.Failure.Operation != "consumer_subscription" {
+		t.Fatalf("unexpected health after failed subscription: %+v", health)
 	}
 }
