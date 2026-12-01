@@ -26,10 +26,43 @@ import (
 const replicaSnapshotEnv = "SERVICEDISCOVERY_TEST_REPLICA_SNAPSHOT"
 
 type replicaSnapshot struct {
-	Ready    bool
-	Claims   int
-	Replicas []int64
-	Peers    []int64
+	Ready           bool
+	Claims          int
+	TopicPartitions int
+	PartitionError  string
+	Replicas        []int64
+	Peers           []int64
+}
+
+func TestDiscoveryDuplicateInstanceIDIsUnready(t *testing.T) {
+	const partitions = 3
+	_, _, topic := kafkaTestTopic(t, partitions, nil)
+	dir := t.TempDir()
+	firstPath := filepath.Join(dir, "first.json")
+	secondPath := filepath.Join(dir, "duplicate.json")
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	t.Cleanup(cancel)
+	startKafkaReplica(t, ctx, topic, firstPath, 1)
+	eventually(t, func() bool {
+		h := readReplica(firstPath)
+		return h.Ready && h.Claims == partitions && h.TopicPartitions == partitions
+	})
+
+	duplicate := startKafkaReplica(t, ctx, topic, secondPath, 1)
+	eventually(t, func() bool {
+		first, second := readReplica(firstPath), readReplica(secondPath)
+		return !first.Ready && !second.Ready && first.Claims+second.Claims == partitions &&
+			first.PartitionError == "partition_assignment_mismatch" && second.PartitionError == "partition_assignment_mismatch"
+	})
+	if err := stopKafkaReplica(duplicate); err != nil {
+		t.Fatal(err)
+	}
+	secondPath = filepath.Join(dir, "distinct.json")
+	startKafkaReplica(t, ctx, topic, secondPath, 2)
+	eventually(t, func() bool {
+		first, second := readReplica(firstPath), readReplica(secondPath)
+		return first.Ready && second.Ready && first.Claims == partitions && second.Claims == partitions
+	})
 }
 
 func kafkaTestTopic(t *testing.T, partitions int32, config map[string]*string) (KafkaConfig, sarama.ClusterAdmin, string) {
@@ -266,10 +299,11 @@ func TestDiscoveryKafkaReplicaProcess(t *testing.T) {
 	cfg := testKafkaConfig()
 	cfg.Broker.Brokers = strings.Split(os.Getenv("KAFKA_TEST_BROKERS"), ",")
 	cfg.Consumer.GroupID = "intentionally-shared"
+	endpointSuffix := strings.TrimSuffix(filepath.Base(path), ".json")
 	d, err := newDiscovery(Config{
 		Topic: topic, ServiceType: topic, InstanceID: id,
-		PrivateEndpoint:   "https://replica-" + suffix + ":17004",
-		PublicEndpoint:    "https://replica-" + suffix + ":16004",
+		PrivateEndpoint:   "https://replica-" + endpointSuffix + ":17004",
+		PublicEndpoint:    "https://replica-" + endpointSuffix + ":16004",
 		KeepAliveInterval: 400 * time.Millisecond, ExpiryMultiplier: 10, SweepInterval: 75 * time.Millisecond,
 		Ordering: OrderingNone,
 	}, cfg, slog.Default(), testServiceVersion)
@@ -296,7 +330,10 @@ func TestDiscoveryKafkaReplicaProcess(t *testing.T) {
 			return
 		case <-ticker.C:
 			h := d.Health()
-			snapshot := replicaSnapshot{Ready: h.Ready, Claims: h.Consumer.AssignedClaims}
+			snapshot := replicaSnapshot{
+				Ready: h.Ready, Claims: h.Consumer.AssignedClaims,
+				TopicPartitions: h.TopicPartitions, PartitionError: h.PartitionError,
+			}
 			for _, instance := range d.Store().GetAllServiceInstances(topic) {
 				snapshot.Replicas = append(snapshot.Replicas, instance.ID)
 			}

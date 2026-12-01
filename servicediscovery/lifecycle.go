@@ -22,10 +22,10 @@ type producerFactory func(kafka.BrokerConfig, kafka.ProducerConfig, ...kafka.Pro
 // Start initializes Kafka clients and starts discovery. Use Health to check readiness
 // and Done to observe terminal failure or shutdown.
 func (d *Discovery) Start(parent context.Context) error {
-	return d.start(parent, kafka.NewConsumer, kafka.NewProducer)
+	return d.start(parent, kafka.NewConsumer, kafka.NewProducer, d.monitorPartitions)
 }
 
-func (d *Discovery) start(parent context.Context, newConsumer consumerFactory, newProducer producerFactory) error {
+func (d *Discovery) start(parent context.Context, newConsumer consumerFactory, newProducer producerFactory, monitorPartitions func(context.Context)) error {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -36,7 +36,7 @@ func (d *Discovery) start(parent context.Context, newConsumer consumerFactory, n
 		d.log.WarnContext(parent, "discovery start rejected", "state", state)
 		return ErrAlreadyStarted
 	}
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancelCause(parent)
 	d.runCtx = ctx
 	d.cancel = cancel
 	d.status.State = StateStarting
@@ -74,11 +74,11 @@ func (d *Discovery) start(parent context.Context, newConsumer consumerFactory, n
 	}
 	d.mu.Unlock()
 
-	go d.run(ctx, cancel, consumer, producer)
+	go d.run(ctx, cancel, consumer, producer, monitorPartitions)
 	return ctx.Err()
 }
 
-func (d *Discovery) failStart(ctx context.Context, cancel context.CancelFunc, operation string, err error, consumer kafka.Consumer) error {
+func (d *Discovery) failStart(ctx context.Context, cancel context.CancelCauseFunc, operation string, err error, consumer kafka.Consumer) error {
 	state := StateFailed
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		state = StateStopped
@@ -86,7 +86,7 @@ func (d *Discovery) failStart(ctx context.Context, cancel context.CancelFunc, op
 	} else {
 		d.recordFailure(operation, kafkaErrorCode(err), kafka.ConsumerHealth{})
 	}
-	cancel()
+	cancel(nil)
 	var closeErr error
 	if consumer != nil {
 		closeErr = consumer.Close()
@@ -96,10 +96,11 @@ func (d *Discovery) failStart(ctx context.Context, cancel context.CancelFunc, op
 	return fmt.Errorf("discovery %s: %w", operation, errors.Join(err, closeErr))
 }
 
-func (d *Discovery) run(ctx context.Context, cancel context.CancelFunc, consumer kafka.Consumer, producer kafka.Producer) {
+func (d *Discovery) run(ctx context.Context, cancel context.CancelCauseFunc, consumer kafka.Consumer, producer kafka.Producer, monitorPartitions func(context.Context)) {
 	var workers sync.WaitGroup
 	workers.Go(func() { d.publisherLoop(ctx) })
 	workers.Go(func() { d.sweeperLoop(ctx) })
+	workers.Go(func() { monitorPartitions(ctx) })
 	if ctx.Err() == nil {
 		d.log.InfoContext(ctx, "discovery loops started")
 	}
@@ -108,15 +109,20 @@ func (d *Discovery) run(ctx context.Context, cancel context.CancelFunc, consumer
 	consumerHealth := consumer.Health()
 	finalState := StateStopped
 	ctxErr := ctx.Err()
-	cancel()
-	if ctxErr == nil || (runErr != nil && !errors.Is(runErr, ctxErr) && !errors.Is(runErr, kafka.ErrConsumerClosed)) {
+	cancel(nil)
+	var publishErr publishFailure
+	switch {
+	case errors.As(context.Cause(ctx), &publishErr):
+		d.recordFailure("producer_publish", string(publishErr), consumerHealth)
+		finalState = StateFailed
+	case ctxErr == nil || (runErr != nil && !errors.Is(runErr, ctxErr) && !errors.Is(runErr, kafka.ErrConsumerClosed)):
 		code := kafkaErrorCode(runErr)
 		if runErr == nil {
 			code = "unexpected_exit"
 		}
 		d.recordFailure("consumer_run", code, consumerHealth)
 		finalState = StateFailed
-	} else {
+	default:
 		d.mu.Lock()
 		d.status.State = StateStopping
 		d.mu.Unlock()
@@ -172,7 +178,7 @@ func (d *Discovery) Stop(ctx context.Context) error {
 		d.finish(StateStopped, nil)
 	case StateStarting, StateRunning:
 		d.status.State = StateStopping
-		d.cancel()
+		d.cancel(nil)
 		d.mu.Unlock()
 	default:
 		d.mu.Unlock()

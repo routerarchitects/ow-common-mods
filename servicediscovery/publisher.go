@@ -2,9 +2,11 @@ package servicediscovery
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"time"
 
+	"github.com/IBM/sarama"
 	"github.com/routerarchitects/ra-common-mods/kafka"
 )
 
@@ -73,7 +75,47 @@ func (d *Discovery) publishActive(ctx context.Context, event EventType) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return d.publish(ctx, producer, event)
+	err := d.publish(ctx, producer, event)
+	if failure := permanentPublishFailure(err); failure != "" {
+		d.mu.Lock()
+		if d.status.State == StateRunning {
+			d.cancel(failure)
+		}
+		d.mu.Unlock()
+	}
+	return err
+}
+
+type publishFailure string
+
+func (e publishFailure) Error() string { return string(e) }
+
+// Only known permanent errors end discovery. Network failures and unknown
+// errors can recover after reconnecting or a broker change.
+func permanentPublishFailure(err error) publishFailure {
+	var certErr *tls.CertificateVerificationError
+	var configErr sarama.ConfigurationError
+	switch {
+	case errors.Is(err, kafka.ErrProducerClosed), errors.Is(err, sarama.ErrClosedClient), errors.Is(err, sarama.ErrShuttingDown):
+		return "producer_closed"
+	case errors.Is(err, sarama.ErrTopicAuthorizationFailed), errors.Is(err, sarama.ErrClusterAuthorizationFailed),
+		errors.Is(err, sarama.ErrTransactionalIDAuthorizationFailed):
+		return "authorization_failed"
+	case errors.Is(err, sarama.ErrSASLAuthenticationFailed), errors.Is(err, sarama.ErrUnsupportedSASLMechanism):
+		return "authentication_failed"
+	case errors.As(err, &certErr):
+		return "tls_verification_failed"
+	case errors.Is(err, sarama.ErrInvalidTopic):
+		return "invalid_topic"
+	case errors.Is(err, sarama.ErrMessageSizeTooLarge), errors.Is(err, sarama.ErrMessageSetSizeTooLarge):
+		return "message_too_large"
+	case errors.Is(err, sarama.ErrProducerFenced):
+		return "producer_fenced"
+	case errors.Is(err, sarama.ErrInvalidConfig), errors.As(err, &configErr):
+		return "configuration_error"
+	default:
+		return ""
+	}
 }
 
 // publish is serialized by publishMu so the final leave follows in-flight announcements.

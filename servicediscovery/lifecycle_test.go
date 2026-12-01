@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IBM/sarama"
 	"github.com/routerarchitects/ra-common-mods/kafka"
 )
 
@@ -97,6 +98,7 @@ func startWithClients(d *Discovery, ctx context.Context, consumer *lifecycleCons
 		func(kafka.BrokerConfig, kafka.ProducerConfig, ...kafka.ProducerOption) (kafka.Producer, error) {
 			return producer, nil
 		},
+		func(context.Context) { d.recordPartitionMetadata(3, nil) },
 	)
 }
 
@@ -221,6 +223,78 @@ func TestDiscoveryRetriesJoinAndReportsPublishDegradation(t *testing.T) {
 	}
 }
 
+func TestDiscoveryRequiresCompletePartitionCoverage(t *testing.T) {
+	d := testLifecycle()
+	stopTestDiscovery(t, d)
+	if err := startWithClients(d, nil, &lifecycleConsumer{exit: make(chan error)}, &lifecycleProducer{}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return d.Health().Ready })
+
+	d.recordPartitionMetadata(4, nil)
+	if h := d.Health(); h.Ready || h.PartitionError != "partition_assignment_mismatch" || h.TopicPartitions != 4 {
+		t.Fatalf("partial coverage should make discovery unready: %+v", h)
+	}
+	d.recordPartitionMetadata(3, nil)
+	if h := d.Health(); !h.Ready || h.PartitionError != "" {
+		t.Fatalf("full coverage should restore readiness: %+v", h)
+	}
+	d.recordPartitionMetadata(0, sarama.ErrOutOfBrokers)
+	if h := d.Health(); h.Ready || h.PartitionError != "metadata_no_brokers" || h.TopicPartitions != 3 {
+		t.Fatalf("unavailable metadata should make discovery unready: %+v", h)
+	}
+	d.recordPartitionMetadata(3, nil)
+	if h := d.Health(); !h.Ready {
+		t.Fatalf("metadata recovery should restore readiness: %+v", h)
+	}
+}
+
+func TestPermanentPublishFailureStopsDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{"automatic heartbeat authorization failure", &sarama.ProducerError{Err: sarama.ErrTopicAuthorizationFailed}, "authorization_failed"},
+		{"manual publish with closed producer", kafka.ErrProducerClosed, "producer_closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testLifecycle()
+			d.dcfg.KeepAliveInterval = time.Hour
+			if tc.err != kafka.ErrProducerClosed {
+				d.dcfg.KeepAliveInterval = 25 * time.Millisecond
+			}
+			var fail atomic.Bool
+			c := &lifecycleConsumer{exit: make(chan error)}
+			p := &lifecycleProducer{send: func(_ context.Context, event EventType) error {
+				if event == EventKeepAlive && fail.Load() {
+					return tc.err
+				}
+				return nil
+			}}
+			stopTestDiscovery(t, d)
+			if err := startWithClients(d, nil, c, p); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, func() bool { return d.Health().Ready })
+			fail.Store(true)
+			if tc.err == kafka.ErrProducerClosed {
+				if err := d.PublishNow(t.Context(), EventKeepAlive); !errors.Is(err, tc.err) {
+					t.Fatalf("publish error = %v, want %v", err, tc.err)
+				}
+			}
+			waitDone(t, d.Done())
+			h := d.Health()
+			if h.Ready || h.State != StateFailed || h.Failure == nil || h.Failure.Operation != "producer_publish" || h.Failure.Code != tc.code {
+				t.Fatalf("unexpected health after permanent publish failure: %+v", h)
+			}
+			if p.events[len(p.events)-1] != EventLeave || p.closed != 1 || c.closed.Load() != 1 {
+				t.Fatalf("cleanup events %v, producer closes %d, consumer closes %d", p.events, p.closed, c.closed.Load())
+			}
+		})
+	}
+}
+
 func TestConcurrentStopDrainsPublishBeforeLeave(t *testing.T) {
 	d := testLifecycle()
 	c := &lifecycleConsumer{exit: make(chan error)}
@@ -305,6 +379,7 @@ func TestStopDuringStartup(t *testing.T) {
 				<-release
 				return p, nil
 			},
+			func(context.Context) {},
 		)
 	}()
 	waitDone(t, creating)

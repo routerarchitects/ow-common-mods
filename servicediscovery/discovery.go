@@ -33,7 +33,7 @@ type Discovery struct {
 	mu              sync.Mutex
 	status          Health
 	runCtx          context.Context
-	cancel          context.CancelFunc
+	cancel          context.CancelCauseFunc
 	done            chan struct{}
 	stopErr         error
 	consumer        kafka.Consumer

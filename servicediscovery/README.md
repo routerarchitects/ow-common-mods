@@ -21,9 +21,11 @@ Use Go 1.26.11 or newer. Load `servicediscovery.Config` and `servicediscovery.Ka
 
 ## Health and recovery
 
-- `Start(ctx)` initializes the Kafka clients and launches the discovery loops. Use `Health().Ready` for application readiness. It requires an active consumer assignment and a recent acknowledged join or heartbeat, with no subsequent publish error. Peers become discoverable as their join or keep-alive events arrive.
-- Discovery retries a failed join at the heartbeat interval. Heartbeat failures make discovery unready until publishing succeeds again. Kafka handles transient consumer failures and rebalances, while the registry continues to expire stale peers.
-- A terminal consumer exit makes discovery unready, stops announcements, clears the registry, and attempts to publish leave before closing the producer. Watch `Done()` for completed cleanup and use `Health().Failure` for the operation, safe error code, and timestamp. After `Done()`, an application can create a fresh discovery instance or let its supervisor restart the process.
+- `Start(ctx)` initializes the Kafka clients and launches the discovery loops. Use `Health().Ready` for application readiness. It requires an assignment covering every partition and a recent acknowledged announcement, with no subsequent publish error. Peers become discoverable as their join or keep-alive events arrive.
+- A join or keep-alive advertises that the instance is alive and publishing. Announcements continue during transient consumer outages and rebalances. Apps should check their own dependencies before accepting traffic. Direct RPC callers may bypass a readiness-aware load balancer, so a dependency-sensitive endpoint should return an unavailable response while it cannot serve requests.
+- Discovery refreshes the topic partition count every five seconds using the configured Kafka broker credentials. Those credentials need to be able to describe the discovery topic. If metadata is unavailable or a replica receives a partial assignment, discovery becomes unready. Compare `Health().TopicPartitions` with `Health().Consumer.AssignedClaims` and check `Health().PartitionError`. A mismatch can indicate two replicas using the same instance ID.
+- Discovery retries temporary publish failures, such as timeouts or broker outages, at the heartbeat interval. Readiness recovers after the next acknowledged announcement. Known permanent failures, such as denied writes or a closed producer, stop discovery. Other publish errors continue to retry and report a safe diagnostic.
+- A terminal consumer or publisher failure makes discovery unready, stops announcements, clears the registry, and attempts to publish leave before closing the producer. Watch `Done()` for completed cleanup and use `Health().Failure` for the operation, safe error code, and timestamp. After `Done()`, an application can create a fresh discovery instance or let its supervisor restart the process.
 - Canceling the parent context or calling `Stop(ctx)` initiates the same graceful cleanup. The shutdown context bounds how long the caller waits. An in-flight synchronous Kafka send can continue until its transport and retry budget expires, so configure those timeouts to fit the application's shutdown window.
 - The module adds service type, instance ID, topic, and consumer group to its operational logs. Join, leave, and lifecycle transitions are logged at Info, heartbeat and expiry details at Debug, recoverable publishing and cleanup errors at Warn, and terminal failures at Error. Use the safe health diagnostics for monitoring and shared logs.
 
@@ -57,6 +59,12 @@ Set `KAFKA_BROKERS` to a comma-separated broker list. Broker client ID and authe
 - `KAFKA_PRODUCER_PARTITIONER=hash` is required. The private endpoint remains the Kafka record key, and discovery serializes its writes so an instance's join, keep-alive, and leave stay ordered within the same partition. Keep the topic's partition count stable during a rollout to avoid remapping active keys.
 - Advertise endpoints without credentials, query strings, or fragments. Discovery validates the topic name, endpoints, and registry expiry settings before connecting to Kafka.
 
+## Consumer group retention
+
+When `SYSTEM_INSTANCE_ID` is omitted, each restart creates a new discovery group. Kafka retains committed offsets for empty groups according to its `offsets.retention.minutes` setting. Use `kafka-consumer-groups.sh --list` and `--describe` to check for inactive `<SERVICE_TYPE>-discovery-*` groups after restart loops or large rollouts. [Kafka broker configuration](https://kafka.apache.org/37/configuration/broker-configs/#brokerconfigs_offsets.retention.minutes)
+
+Use a stable, unique `SYSTEM_INSTANCE_ID` for deployments with fixed replica slots. Make sure two running processes never share a slot during rollout. Stable groups reuse their committed offsets, and discovery filters expired announcements when it resumes. Random IDs suit interchangeable replicas without fixed slots.
+
 ## Ordering Strategies
 
 - **`last-seen`**: Sorts instances by the most recent heartbeat. Useful for active-active where you prefer the freshest instance.
@@ -87,7 +95,7 @@ Run the unit and race tests from the module directory.
 go test -race ./...
 ```
 
-Set `KAFKA_TEST_BROKERS` to run the integration tests with a broker that permits test topic creation and deletion and consumer group offset commits. The tests verify registration, leave, and expiry across three partitions, and check that a replica ignores expired records when resuming from a committed offset. [Local Kafka setup](https://github.com/routerarchitects/ra-common-mods/blob/kafka/v0.2.0/kafka/README.md#local-integration-testing)
+Set `KAFKA_TEST_BROKERS` to run the integration tests with a broker that permits test topic creation and deletion and consumer group offset commits. The tests verify registration, leave, and expiry across three partitions, show that duplicate instance IDs make both replicas unready, and check that a replica ignores expired records when resuming from a committed offset. [Local Kafka setup](https://github.com/routerarchitects/ra-common-mods/blob/kafka/v0.2.0/kafka/README.md#local-integration-testing)
 
 ```bash
 KAFKA_TEST_BROKERS=localhost:19092 go test -race -tags integration ./...

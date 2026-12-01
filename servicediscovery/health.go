@@ -28,19 +28,21 @@ type Health struct {
 	State              State
 	Ready              bool
 	Consumer           kafka.ConsumerHealth
+	TopicPartitions    int
+	PartitionError     string
 	LastAnnouncementAt time.Time
 	LastPublishError   string
 	Failure            *Failure
 }
 
-// Failure records a terminal startup or consumer failure.
+// Failure records a terminal discovery failure.
 type Failure struct {
 	Operation string
 	Code      string
 	At        time.Time
 }
 
-// Health reports readiness once Kafka has assigned the consumer at least one
+// Health reports readiness once Kafka has assigned the consumer every topic
 // partition and the latest join or heartbeat was acknowledged recently.
 func (d *Discovery) Health() Health {
 	d.mu.Lock()
@@ -53,8 +55,12 @@ func (d *Discovery) Health() Health {
 	if d.consumer != nil {
 		h.Consumer = d.consumer.Health()
 	}
+	if h.State == StateRunning && h.Consumer.Ready && h.PartitionError == "" &&
+		h.TopicPartitions > 0 && h.Consumer.AssignedClaims != h.TopicPartitions {
+		h.PartitionError = "partition_assignment_mismatch"
+	}
 	h.Ready = h.State == StateRunning && d.runCtx.Err() == nil &&
-		h.Consumer.Ready && h.Consumer.AssignedClaims > 0 &&
+		h.Consumer.Ready && h.TopicPartitions > 0 && h.PartitionError == "" &&
 		h.LastPublishError == "" && !h.LastAnnouncementAt.IsZero() &&
 		time.Since(h.LastAnnouncementAt) < d.dcfg.expiry()
 	return h
