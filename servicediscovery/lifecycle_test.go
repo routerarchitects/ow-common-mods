@@ -341,7 +341,7 @@ func TestDiscoveryValidationRejectsUnsafeConfiguration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testLifecycle().dcfg
 			tc.edit(&cfg)
-			err := validateConfig(cfg)
+			err := validateConfig(cfg, testServiceVersion)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "secret") {
 				t.Fatalf("unexpected validation error: %v", err)
 			}

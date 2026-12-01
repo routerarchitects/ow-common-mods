@@ -86,7 +86,7 @@ func DefaultProducerConfig() ProducerConfig {
 
 var kafkaTopicName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,249}$`)
 
-func validateConfig(cfg Config) error {
+func validateConfig(cfg Config, version string) error {
 	var errs []error
 	if cfg.Topic == "" {
 		errs = append(errs, errors.New("topic is required"))
@@ -99,7 +99,7 @@ func validateConfig(cfg Config) error {
 	if strings.TrimSpace(cfg.ServiceType) == "" || strings.TrimSpace(cfg.ServiceType) != cfg.ServiceType {
 		errs = append(errs, errors.New("service type is required and must have no surrounding whitespace"))
 	}
-	if strings.TrimSpace(GetServiceVersion()) == "" {
+	if strings.TrimSpace(version) == "" {
 		errs = append(errs, errors.New("service version is required"))
 	}
 	if !validEndpoint(cfg.PrivateEndpoint) {

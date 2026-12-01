@@ -32,7 +32,8 @@ type replicaSnapshot struct {
 	Peers    []int64
 }
 
-func TestDiscoveryAcrossKafkaPartitions(t *testing.T) {
+func kafkaTestTopic(t *testing.T, partitions int32, config map[string]*string) (KafkaConfig, sarama.ClusterAdmin, string) {
+	t.Helper()
 	brokers := os.Getenv("KAFKA_TEST_BROKERS")
 	if brokers == "" {
 		t.Skip("set KAFKA_TEST_BROKERS to run the Kafka integration test")
@@ -46,11 +47,18 @@ func TestDiscoveryAcrossKafkaPartitions(t *testing.T) {
 	t.Cleanup(func() { _ = admin.Close() })
 
 	topic := fmt.Sprintf("service_events_test_%d", time.Now().UnixNano())
-	const partitions = 3
-	if err := admin.CreateTopic(topic, &sarama.TopicDetail{NumPartitions: partitions, ReplicationFactor: 1}, false); err != nil {
+	if err := admin.CreateTopic(topic, &sarama.TopicDetail{
+		NumPartitions: partitions, ReplicationFactor: 1, ConfigEntries: config,
+	}, false); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = admin.DeleteTopic(topic) })
+	return cfg, admin, topic
+}
+
+func TestDiscoveryAcrossKafkaPartitions(t *testing.T) {
+	const partitions = 3
+	cfg, _, topic := kafkaTestTopic(t, partitions, nil)
 	producer, err := kafka.NewProducer(cfg.Broker, kafka.ProducerConfig(cfg.Producer))
 	if err != nil {
 		t.Fatal(err)
@@ -132,6 +140,73 @@ func TestDiscoveryAcrossKafkaPartitions(t *testing.T) {
 	}
 }
 
+func TestDiscoveryRejectsExpiredBacklogAfterResume(t *testing.T) {
+	timestampType := "CreateTime"
+	cfg, admin, topic := kafkaTestTopic(t, 1, map[string]*string{"message.timestamp.type": &timestampType})
+	d, err := newDiscovery(Config{
+		Topic: topic, ServiceType: topic, InstanceID: 1, InitialOffset: "newest",
+		PrivateEndpoint: "localhost:17004", PublicEndpoint: "localhost:16004",
+		KeepAliveInterval: time.Second, ExpiryMultiplier: 20, SweepInterval: 100 * time.Millisecond,
+		Ordering: OrderingNone,
+	}, cfg, nil, testServiceVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopTestDiscovery(t, d)
+
+	producerConfig := sarama.NewConfig()
+	producerConfig.Producer.Return.Successes = true
+	producer, err := sarama.NewSyncProducer(cfg.Broker.Brokers, producerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = producer.Close() })
+	publish := func(event EventType, id int64, timestamp time.Time) int64 {
+		t.Helper()
+		endpoint := fmt.Sprintf("fixture-%d:17004", id)
+		payload, err := MarshalWireMessage(WireMessage{
+			Event: event, ID: id, Type: "fixture", PrivateEndPoint: endpoint,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, offset, err := producer.SendMessage(&sarama.ProducerMessage{
+			Topic: topic, Key: sarama.StringEncoder(endpoint), Value: sarama.ByteEncoder(payload), Timestamp: timestamp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return offset
+	}
+	stale := time.Now().Add(-time.Minute)
+	firstOffset := publish(EventJoin, 10, stale)
+	publish(EventKeepAlive, 11, stale)
+	fresh := time.Now().UTC().Truncate(time.Millisecond)
+	publish(EventKeepAlive, 12, fresh)
+	commit, err := admin.AlterConsumerGroupOffsets(d.kcfg.Consumer.GroupID,
+		map[string]map[int32]sarama.OffsetAndMetadata{topic: {0: {Offset: firstOffset, LeaderEpoch: -1}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partitionErr, ok := commit.Errors[topic][0]; !ok || partitionErr != sarama.ErrNoError {
+		t.Fatalf("commit starting offset: %v", commit.Errors)
+	}
+	if err := d.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// This heartbeat is already in Kafka, so seeing it proves the consumer resumed from the saved offset.
+	eventually(t, func() bool {
+		return slices.ContainsFunc(d.Store().GetAllServiceInstances("fixture"), func(peer Instance) bool {
+			return peer.ID == 12
+		})
+	})
+	peers := d.Store().GetAllServiceInstances("fixture")
+	if len(peers) != 1 || peers[0].ID != 12 || !peers[0].LastSeenUTC.Equal(fresh) {
+		t.Fatalf("expected only the fresh peer with its original record timestamp, got %+v", peers)
+	}
+}
+
 func startKafkaReplica(t *testing.T, ctx context.Context, topic, path string, id int64) *exec.Cmd {
 	t.Helper()
 	executable, err := os.Executable()
@@ -191,13 +266,13 @@ func TestDiscoveryKafkaReplicaProcess(t *testing.T) {
 	cfg := testKafkaConfig()
 	cfg.Broker.Brokers = strings.Split(os.Getenv("KAFKA_TEST_BROKERS"), ",")
 	cfg.Consumer.GroupID = "intentionally-shared"
-	d, err := New(Config{
+	d, err := newDiscovery(Config{
 		Topic: topic, ServiceType: topic, InstanceID: id,
 		PrivateEndpoint:   "https://replica-" + suffix + ":17004",
 		PublicEndpoint:    "https://replica-" + suffix + ":16004",
 		KeepAliveInterval: 400 * time.Millisecond, ExpiryMultiplier: 10, SweepInterval: 75 * time.Millisecond,
 		Ordering: OrderingNone,
-	}, cfg, slog.Default())
+	}, cfg, slog.Default(), testServiceVersion)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -52,6 +52,7 @@ Set `KAFKA_BROKERS` to a comma-separated broker list. Broker client ID and authe
 - Replace `kafka.Config` in callers with `servicediscovery.KafkaConfig`. For programmatic configuration, use `servicediscovery.DefaultProducerConfig()` with Kafka's default broker and consumer config constructors.
 - Discovery owns the group ID `<SERVICE_TYPE>-discovery-<instance ID>`. Each replica needs a distinct private endpoint and, if configured explicitly, a distinct instance ID. Keep discovery groups separate from shared inventory groups.
 - Move any explicit `KAFKA_CONSUMER_INITIAL_OFFSET` setting for discovery to `DISCOVERY_INITIAL_OFFSET`. New groups default to `newest`. A reused group continues from its committed offsets.
+- Discovery uses the Kafka record timestamp for joins and keep-alives. It ignores announcements older than the registry expiry window, records without a timestamp, and timestamps more than two seconds ahead of the local clock. It clamps smaller future offsets to the local time. Keep producer, broker, and consumer clocks synchronized. Leave events still remove matching peers when consumed.
 - Discovery defaults to `KAFKA_PRODUCER_REQUIRED_ACKS=1` and `KAFKA_PRODUCER_IDEMPOTENT=false`. Leader acknowledgement is sufficient because keep-alives restore registration after a lost announcement and stale instances expire if a leave is lost. Deployments that need stronger durability can set `KAFKA_PRODUCER_REQUIRED_ACKS=-1` to wait for all in-sync replicas and can also enable idempotency in that mode. Leader acknowledgement requires idempotency disabled.
 - `KAFKA_PRODUCER_PARTITIONER=hash` is required. The private endpoint remains the Kafka record key, and discovery serializes its writes so an instance's join, keep-alive, and leave stay ordered within the same partition. Keep the topic's partition count stable during a rollout to avoid remapping active keys.
 - Advertise endpoints without credentials, query strings, or fragments. Discovery validates the topic name, endpoints, and registry expiry settings before connecting to Kafka.
@@ -83,12 +84,11 @@ A discovery instance runs once. `New` returns `ErrSingletonAlreadyCreated` while
 Run the unit and race tests from the module directory.
 
 ```bash
-go test -race -ldflags '-X github.com/routerarchitects/ra-common-mods/buildinfo.commitHash=discovery-test' ./...
+go test -race ./...
 ```
 
-Set `KAFKA_TEST_BROKERS` to run the integration test with a broker that permits test topic creation and deletion. It launches two discovery processes, publishes across three partitions, and verifies registration, leave, and expiry. [Local Kafka setup](https://github.com/routerarchitects/ra-common-mods/blob/kafka/v0.2.0/kafka/README.md#local-integration-testing)
+Set `KAFKA_TEST_BROKERS` to run the integration tests with a broker that permits test topic creation and deletion and consumer group offset commits. The tests verify registration, leave, and expiry across three partitions, and check that a replica ignores expired records when resuming from a committed offset. [Local Kafka setup](https://github.com/routerarchitects/ra-common-mods/blob/kafka/v0.2.0/kafka/README.md#local-integration-testing)
 
 ```bash
-KAFKA_TEST_BROKERS=localhost:19092 go test -race -tags integration \
-  -ldflags '-X github.com/routerarchitects/ra-common-mods/buildinfo.commitHash=discovery-test' ./...
+KAFKA_TEST_BROKERS=localhost:19092 go test -race -tags integration ./...
 ```

@@ -48,6 +48,10 @@ var (
 )
 
 func New(dcfg Config, kcfg KafkaConfig, logger *slog.Logger) (*Discovery, error) {
+	return newDiscovery(dcfg, kcfg, logger, GetServiceVersion())
+}
+
+func newDiscovery(dcfg Config, kcfg KafkaConfig, logger *slog.Logger, version string) (*Discovery, error) {
 	singletonMu.Lock()
 	defer singletonMu.Unlock()
 
@@ -59,7 +63,7 @@ func New(dcfg Config, kcfg KafkaConfig, logger *slog.Logger) (*Discovery, error)
 		return nil, ErrSingletonAlreadyCreated
 	}
 
-	if err := errors.Join(validateConfig(dcfg), validateKafkaConfig(kcfg)); err != nil {
+	if err := errors.Join(validateConfig(dcfg, version), validateKafkaConfig(kcfg)); err != nil {
 		logger.Error("invalid discovery configuration", "error", err)
 		return nil, err
 	}
@@ -82,7 +86,7 @@ func New(dcfg Config, kcfg KafkaConfig, logger *slog.Logger) (*Discovery, error)
 		ID:              id,
 		Key:             key,
 		Type:            dcfg.ServiceType,
-		Version:         GetServiceVersion(),
+		Version:         version,
 		PrivateEndPoint: dcfg.PrivateEndpoint,
 		PublicEndPoint:  dcfg.PublicEndpoint,
 		LastSeenUTC:     time.Now().UTC(),
@@ -139,6 +143,8 @@ func (d *Discovery) GetInstances() *Discovery {
 	return singleton
 }
 
+const announcementClockSkew = 2 * time.Second
+
 func (d *Discovery) handleMessage(ctx context.Context, m *kafka.Message) error {
 	if m == nil {
 		return nil
@@ -157,9 +163,27 @@ func (d *Discovery) handleMessage(ctx context.Context, m *kafka.Message) error {
 		return nil
 	}
 
-	now := time.Now().UTC()
 	switch wm.Event {
 	case EventJoin, EventKeepAlive:
+		now := time.Now().UTC()
+		seenAt := m.Timestamp.UTC()
+		var reason string
+		switch {
+		case seenAt.IsZero():
+			reason = "missing_timestamp"
+		case seenAt.After(now.Add(announcementClockSkew)):
+			reason = "future_timestamp"
+		case now.Sub(seenAt) > d.dcfg.expiry():
+			reason = "expired_announcement"
+		}
+		if reason != "" {
+			d.log.DebugContext(ctx, "ignoring discovery announcement", "reason", reason,
+				"partition", m.Partition, "offset", m.Offset)
+			return nil
+		}
+		if seenAt.After(now) {
+			seenAt = now
+		}
 		d.store.upsert(Instance{
 			ID:              wm.ID,
 			Key:             wm.Key,
@@ -167,7 +191,7 @@ func (d *Discovery) handleMessage(ctx context.Context, m *kafka.Message) error {
 			Version:         wm.Version,
 			PrivateEndPoint: wm.PrivateEndPoint,
 			PublicEndPoint:  wm.PublicEndPoint,
-			LastSeenUTC:     now,
+			LastSeenUTC:     seenAt,
 		})
 	case EventLeave:
 		d.store.removeByTypeID(wm.Type, wm.ID)
