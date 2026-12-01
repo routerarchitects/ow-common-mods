@@ -104,10 +104,11 @@ func (s *store) removeByTypeID(serviceType string, id int64) {
 
 }
 
-func (s *store) sweepExpired(now time.Time, expiryTimeout time.Duration) {
+func (s *store) sweepExpired(now time.Time, expiryTimeout time.Duration) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var expired int
 	for svcType, m := range s.byTypeID {
 		for id, inst := range m {
 			if inst == nil {
@@ -117,6 +118,7 @@ func (s *store) sweepExpired(now time.Time, expiryTimeout time.Duration) {
 			if now.Sub(inst.LastSeenUTC) > expiryTimeout {
 				delete(s.byPrivateEP, inst.PrivateEndPoint)
 				delete(m, id)
+				expired++
 			}
 		}
 		if len(m) == 0 {
@@ -124,6 +126,15 @@ func (s *store) sweepExpired(now time.Time, expiryTimeout time.Duration) {
 			delete(s.rrCursor, svcType)
 		}
 	}
+	return expired
+}
+
+func (s *store) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.byTypeID)
+	clear(s.byPrivateEP)
+	clear(s.rrCursor)
 }
 
 // GetAllServiceInstances returns discovered instances for a given service type.

@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -10,81 +10,80 @@ import (
 
 	"github.com/caarlos0/env/v11"
 	"github.com/routerarchitects/ow-common-mods/servicediscovery"
-	"github.com/routerarchitects/ra-common-mods/kafka"
-	ra_logger "github.com/routerarchitects/ra-common-mods/logger"
+	"github.com/routerarchitects/ra-common-mods/logger"
 )
 
 type Config struct {
-	Log       ra_logger.Config
-	Kafka     kafka.Config
+	Log       logger.Config
+	Kafka     servicediscovery.KafkaConfig
 	Discovery servicediscovery.Config
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	var cfg Config
 	if err := env.Parse(&cfg); err != nil {
-		panic(err)
+		slog.Error("invalid discovery environment", "error_code", "environment_parse_failed")
+		return 1
 	}
-	logger, shutdown, err := ra_logger.Init(cfg.Log)
+	appLog, shutdown, err := logger.Init(cfg.Log)
 	if err != nil {
-		panic(err)
+		slog.Error("logger initialization failed", "error_code", "logger_initialization_failed")
+		return 1
 	}
 	defer shutdown()
 
-	logger.Info("Logger Initiated")
-
-	serviceDiscoveryLogger := ra_logger.Subsystem("service-discovery")
-	serviceDiscoveryLogger.Info("Service Discovery Logger Initiated")
-
-	// Create discovery from env (via interface)
-	discovery, err := servicediscovery.New(cfg.Discovery, cfg.Kafka, serviceDiscoveryLogger)
+	discovery, err := servicediscovery.New(cfg.Discovery, cfg.Kafka, logger.Subsystem("service-discovery"))
 	if err != nil {
-		log.Fatalf("failed to create discovery: %v", err)
+		return 1
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// Start discovery
-	if err := discovery.Start(ctx); err != nil {
-		log.Fatalf("failed to start discovery: %v", err)
+	startErr := discovery.Start(ctx)
+	if startErr == nil {
+		observe(ctx, appLog, discovery)
 	}
-	logger.Info("service discovery started")
 
-	// Periodically query a single discovered instance based on ordering strategy
-	go func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
+	stopCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	if err := discovery.Stop(stopCtx); err != nil {
+		appLog.Error("discovery shutdown failed or is still in progress", "error_code", "shutdown_incomplete")
+		return 1
+	}
+	if startErr != nil || discovery.Health().State == servicediscovery.StateFailed {
+		return 1
+	}
+	return 0
+}
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				instance := discovery.Store().GetServiceInstances("owanalytics")
-				if instance == nil {
-					logger.Info("no discovered instance", "service", "owanalytics")
-					continue
-				}
-				logger.Info("selected instance", "service", "owanalytics", "instance", *instance)
+func observe(ctx context.Context, log *slog.Logger, discovery *servicediscovery.Discovery) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	var wasReady bool
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-discovery.Done():
+			return
+		case <-ticker.C:
+			health := discovery.Health()
+			if health.Ready != wasReady {
+				log.Info("discovery readiness changed", "ready", health.Ready, "state", health.State)
+				wasReady = health.Ready
+			}
+			if !health.Ready {
+				continue
+			}
+			if peer := discovery.Store().GetServiceInstances("owanalytics"); peer != nil {
+				log.Debug("selected discovery peer", "service_type", peer.Type, "instance_id", peer.ID)
 			}
 		}
-	}()
-
-	// Wait for SIGTERM / SIGINT
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-	sig := <-sigCh
-	logger.Info("received shutdown signal", "signal", sig.String())
-
-	// Graceful stop (publishes leave)
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-
-	if err := discovery.Stop(shutdownCtx); err != nil {
-		logger.Error("error during discovery shutdown", "error", err)
 	}
-
-	logger.Info("service stopped cleanly")
 }
