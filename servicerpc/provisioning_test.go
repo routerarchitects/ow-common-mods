@@ -163,7 +163,7 @@ func TestProvisioningLookupsUseDistinctResourcePaths(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.RequestURI {
 		case "/api/v1/inventory/abcdef123456":
-			fmt.Fprint(w, `{"id":"registration-1","serialNumber":"abcdef123456","created":1796209331,"venue":"venue?#1"}`)
+			fmt.Fprint(w, `{"id":"registration-1","serialNumber":"abcdef123456","created":1796209331,"platform":"","venue":"venue?#1"}`)
 		case "/api/v1/venue/venue%3F%231":
 			fmt.Fprint(w, `{"id":"venue?#1","entity":"entity-1","parent":""}`)
 		case "/api/v1/entity/entity-1":
@@ -201,7 +201,7 @@ func TestProvisioningPinnedScanKeepsEndpointAndKeyTogether(t *testing.T) {
 		case "true":
 			fmt.Fprint(w, `{"count":1}`)
 		default:
-			fmt.Fprint(w, `{"taglist":[{"id":"registration-a"}]}`)
+			fmt.Fprint(w, `{"taglist":[{"id":"registration-a","serialNumber":"abcdef123456","created":1796209331,"platform":"AP"}]}`)
 		}
 	}))
 	defer serverA.Close()
@@ -299,6 +299,7 @@ func TestProvisioningDistinguishesUpstreamFailureAndMalformedSuccess(t *testing.
 		{name: "unauthorized", status: http.StatusUnauthorized, code: apperror.CodeUnauthorized},
 		{name: "not found", status: http.StatusNotFound, code: apperror.CodeNotFound},
 		{name: "gateway timeout", status: http.StatusGatewayTimeout, code: apperror.CodeTimeout},
+		{name: "unexpected success status", status: http.StatusNoContent, code: apperror.CodeInternal},
 		{name: "invalid JSON", status: http.StatusOK, body: `{`, code: apperror.CodeInternal},
 		{name: "old service-only response", status: http.StatusOK, body: `{"taglist":[]}`, code: apperror.CodeInternal},
 		{name: "valid zero count", status: http.StatusOK, body: `{"count":0}`},
@@ -322,7 +323,7 @@ func TestProvisioningDistinguishesUpstreamFailureAndMalformedSuccess(t *testing.
 			if apperror.CodeOf(err) != tc.code {
 				t.Fatalf("expected %s, got %v", tc.code, err)
 			}
-			if tc.status == http.StatusOK {
+			if tc.status >= 200 && tc.status < 300 {
 				if !errors.Is(err, owprov.ErrMalformedResponse) {
 					t.Fatalf("expected a malformed-response error, got %v", err)
 				}
@@ -333,6 +334,33 @@ func TestProvisioningDistinguishesUpstreamFailureAndMalformedSuccess(t *testing.
 				t.Fatalf("expected upstream HTTP status %d, got %v", tc.status, err)
 			}
 		})
+	}
+}
+
+func TestProvisioningRejectsInventoryRecordsWithoutIdentityOrCreationTime(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/inventory" {
+			fmt.Fprint(w, `{"taglist":[{}]}`)
+			return
+		}
+		if r.URL.Path == "/api/v1/inventory/abcdef123456" {
+			fmt.Fprint(w, `{"id":"registration-a","serialNumber":"abcdef123456","platform":""}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"registration-b","serialNumber":"abcdef123457","created":1796209331}`)
+	}))
+	defer server.Close()
+	client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := client.ListInventory(ctx, 0, 1); !errors.Is(err, owprov.ErrMalformedResponse) {
+		t.Errorf("expected malformed page error for record without fields, got %v", err)
+	}
+	if _, err := client.GetInventory(ctx, "abcdef123456"); !errors.Is(err, owprov.ErrMalformedResponse) {
+		t.Errorf("expected malformed lookup error for missing created time, got %v", err)
+	}
+	if _, err := client.GetInventory(ctx, "abcdef123457"); !errors.Is(err, owprov.ErrMalformedResponse) {
+		t.Errorf("expected malformed lookup error for missing platform, got %v", err)
 	}
 }
 

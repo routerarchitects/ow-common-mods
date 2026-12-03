@@ -4,6 +4,8 @@
 
 package owprov
 
+import "strings"
+
 // InventoryRecord contains the fields used to identify and place an OWPROV
 // registration. Placement pointers preserve explicit empty assignments.
 type InventoryRecord struct {
@@ -17,6 +19,21 @@ type InventoryRecord struct {
 	Subscriber   *string `json:"subscriber"`
 	Location     *string `json:"location"`
 	Contact      *string `json:"contact"`
+}
+
+// Platform is always serialized by OWPROV and can be explicitly empty.
+type inventoryRecordResponse struct {
+	InventoryRecord
+	Platform *string `json:"platform"`
+}
+
+func (r *inventoryRecordResponse) registration() (InventoryRecord, error) {
+	if r == nil || strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.SerialNumber) == "" || r.Created <= 0 || r.Platform == nil {
+		return InventoryRecord{}, malformedResponse("inventory record is missing its registration ID, serial number, creation time, or platform")
+	}
+	record := r.InventoryRecord
+	record.Platform = *r.Platform
+	return record, nil
 }
 
 // Venue contains the placement links used to resolve a venue's owner.

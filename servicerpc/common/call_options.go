@@ -14,7 +14,8 @@ import (
 type CallOption func(*callOptions) error
 
 type callOptions struct {
-	bearerToken string
+	bearerToken  string
+	privateHTTPS bool
 }
 
 // WithBearerToken selects delegated user identity for one request. Pass the

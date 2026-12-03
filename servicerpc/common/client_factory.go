@@ -208,13 +208,13 @@ func (s *ServiceRPCBase) Pin(serviceName string) (*ServiceRPCBase, error) {
 // The provided ctx must include timeout/deadline from the caller. This function
 // uses caller context as the single source of cancellation/timeout behavior.
 func (s *ServiceRPCBase) Send(ctx context.Context, method string, endpoint string, body io.Reader, serviceName string) (Response, error) {
-	return s.send(ctx, method, endpoint, body, serviceName, nil)
+	return s.send(ctx, method, endpoint, body, serviceName, callOptions{})
 }
 
 // SendPrivate dispatches a request to a discovered HTTPS private endpoint.
 // The default identity is the caller service. WithBearerToken selects user identity.
 func (s *ServiceRPCBase) SendPrivate(ctx context.Context, method, endpoint string, body io.Reader, serviceName string, opts ...CallOption) (Response, error) {
-	options := callOptions{}
+	options := callOptions{privateHTTPS: true}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, apperror.New(apperror.CodeInvalidInput, "call option is nil")
@@ -223,10 +223,10 @@ func (s *ServiceRPCBase) SendPrivate(ctx context.Context, method, endpoint strin
 			return nil, err
 		}
 	}
-	return s.send(ctx, method, endpoint, body, serviceName, &options)
+	return s.send(ctx, method, endpoint, body, serviceName, options)
 }
 
-func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body io.Reader, serviceName string, options *callOptions) (Response, error) {
+func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body io.Reader, serviceName string, options callOptions) (Response, error) {
 	if s == nil {
 		return nil, apperror.New(apperror.CodeInternal, "service rpc base is nil")
 	}
@@ -247,17 +247,12 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 	if err != nil {
 		return nil, err
 	}
-	baseURL := strings.TrimSuffix(service.PrivateEndPoint, "/")
-	if options != nil {
-		parsed, err := url.Parse(service.PrivateEndPoint)
-		if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
-			parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(service.PrivateEndPoint, "#") {
-			return nil, apperror.New(apperror.CodeInternal, "discovered private endpoint must be an HTTPS URL without credentials, query, or fragment")
+	requestURL := strings.TrimSuffix(service.PrivateEndPoint, "/") + endpoint
+	if options.privateHTTPS {
+		requestURL, err = privateRequestURL(service.PrivateEndPoint, endpoint)
+		if err != nil {
+			return nil, err
 		}
-		if !strings.HasPrefix(endpoint, "/") || strings.HasPrefix(endpoint, "//") {
-			return nil, apperror.New(apperror.CodeInvalidInput, "endpoint must be an absolute URL path")
-		}
-		baseURL = strings.TrimRight(baseURL, "/")
 	}
 
 	var rawBody []byte
@@ -271,7 +266,7 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 	}
 
 	headers := make(map[string]string, 3)
-	if options != nil && options.bearerToken != "" {
+	if options.bearerToken != "" {
 		headers["Authorization"] = "Bearer " + options.bearerToken
 	} else {
 		headers["X-API-KEY"] = service.Key
@@ -281,9 +276,9 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 		headers[fiber.HeaderContentType] = fiber.MIMEApplicationJSON
 	}
 
-	resp, sendErr := s.requester.Send(ctx, method, baseURL+endpoint, headers, rawBody)
+	resp, sendErr := s.requester.Send(ctx, method, requestURL, headers, rawBody)
 	if sendErr != nil {
-		if options != nil {
+		if options.privateHTTPS {
 			if resp != nil {
 				resp.Close()
 			}
@@ -303,6 +298,18 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 	}
 
 	return resp, nil
+}
+
+func privateRequestURL(baseURL, endpoint string) (string, error) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(baseURL, "#") {
+		return "", apperror.New(apperror.CodeInternal, "discovered private endpoint must be an HTTPS URL without credentials, query, or fragment")
+	}
+	if !strings.HasPrefix(endpoint, "/") || strings.HasPrefix(endpoint, "//") {
+		return "", apperror.New(apperror.CodeInvalidInput, "endpoint must be an absolute URL path")
+	}
+	return strings.TrimRight(baseURL, "/") + endpoint, nil
 }
 
 func privateRequestError(ctx context.Context, err error) error {

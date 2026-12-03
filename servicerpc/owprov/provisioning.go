@@ -69,7 +69,7 @@ func (c *ProvisioningClient) ListInventory(ctx context.Context, offset, limit in
 	}
 	query := url.Values{"offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}}
 	var response struct {
-		Records []*InventoryRecord `json:"taglist"`
+		Records []*inventoryRecordResponse `json:"taglist"`
 	}
 	if err := c.get(ctx, inventoryPath+"?"+query.Encode(), &response, opts); err != nil {
 		return nil, err
@@ -78,22 +78,27 @@ func (c *ProvisioningClient) ListInventory(ctx context.Context, offset, limit in
 		return nil, malformedResponse("inventory page is missing taglist")
 	}
 	records := make([]InventoryRecord, len(response.Records))
-	for i, record := range response.Records {
-		if record == nil {
-			return nil, malformedResponse("inventory page contains a null record")
+	for i, row := range response.Records {
+		record, err := row.registration()
+		if err != nil {
+			return nil, err
 		}
-		records[i] = *record
+		records[i] = record
 	}
 	return records, nil
 }
 
 // GetInventory looks up an OWPROV registration by device serial number.
 func (c *ProvisioningClient) GetInventory(ctx context.Context, serial string, opts ...common.CallOption) (InventoryRecord, error) {
-	var record InventoryRecord
-	if err := c.getRecord(ctx, inventoryPath, serial, &record, opts); err != nil {
+	var row inventoryRecordResponse
+	if err := c.getRecord(ctx, inventoryPath, serial, &row, opts); err != nil {
 		return InventoryRecord{}, err
 	}
-	if record.ID == "" || record.SerialNumber != serial {
+	record, err := row.registration()
+	if err != nil {
+		return InventoryRecord{}, err
+	}
+	if record.SerialNumber != serial {
 		return InventoryRecord{}, malformedResponse("inventory lookup returned an unexpected record")
 	}
 	return record, nil
@@ -139,8 +144,12 @@ func (c *ProvisioningClient) get(ctx context.Context, endpoint string, result an
 		return malformedResponse("empty response")
 	}
 	defer resp.Close()
-	if resp.StatusCode() != http.StatusOK {
-		return responseError(resp.StatusCode(), resp.Body())
+	status := resp.StatusCode()
+	if status != http.StatusOK {
+		if status > http.StatusOK && status < http.StatusMultipleChoices {
+			return malformedResponse("unexpected HTTP success status")
+		}
+		return responseError(status, resp.Body())
 	}
 	if err := json.Unmarshal(resp.Body(), result); err != nil {
 		return malformedResponse("invalid JSON or unexpected field type")

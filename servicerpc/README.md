@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+Copyright (c) 2025 Infernet Systems Pvt Ltd
+Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+-->
+
 # servicerpc
 
 `servicerpc` provides service-to-service clients built on:
@@ -98,6 +104,8 @@ Calls with no options send the discovered `X-API-KEY` and configured `X-INTERNAL
 `ListInventory(ctx, offset, limit)` uses a zero-based offset and a positive limit. It retains OWPROV's registration ID, `created` in Unix seconds, raw platform, and placement values. A nil placement pointer means the field was absent or null. An empty string is an explicit empty assignment.
 
 Use `errors.As(err, &httpErr)` with `var httpErr *owprov.HTTPError` to inspect the upstream HTTP status and, when present, OWPROV's numeric error code. An HTTP 404 is distinct from a discovery failure. Use `errors.Is(err, owprov.ErrMalformedResponse)` to detect an invalid success response. Deadline and cancellation errors preserve their context cause. With the default Fiber requester, a client deadline can return before the server observes cancellation. The context-aware transport work is tracked in [issue #35](https://github.com/routerarchitects/ow-common-mods/issues/35).
+
+For some delegated role combinations OWPROV can return an empty `taglist` to a count request. A count request requires a numeric `count`, so the client returns `ErrMalformedResponse` for that response.
 
 ### Analytics (`servicerpc/analytics`)
 - `GetTimepoints(ctx, req)`
