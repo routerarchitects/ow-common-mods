@@ -8,6 +8,7 @@
 The module currently exposes:
 - `AnalyticsClient` for `owanalytics`
 - `SecurityClient` for `owsec`
+- `ProvisioningClient` for `owprov`
 
 ## Core Design
 
@@ -61,6 +62,42 @@ _ = timepoints
 - `NewServiceRpc(discovery, cfg, logger) (*ServiceRpc, error)`
 - `(*ServiceRpc).AnalyticsClient()`
 - `(*ServiceRpc).SecurityClient()`
+- `(*ServiceRpc).ProvisioningClient()`
+
+### Provisioning (`servicerpc/owprov`)
+
+`CountInventory`, `ListInventory`, `GetInventory`, `GetVenue`, and `GetEntity` use the discovered OWPROV private HTTPS endpoint. Use an OWPROV build that includes the private authentication and `SYSTEM` inventory fix (`142d763`).
+
+```go
+client, err := rpc.ProvisioningClient()
+if err != nil {
+    return err
+}
+
+// Resolve one instance for the duration of a scan.
+scan, err := client.Pin()
+if err != nil {
+    return err
+}
+count, err := scan.CountInventory(ctx)
+if err != nil {
+    return err
+}
+
+// Pass a raw token when performing an individual lookup for a user.
+record, err := client.GetInventory(ctx, serial, servicerpc.WithBearerToken(token))
+if err != nil {
+    return err
+}
+_ = count
+_ = record
+```
+
+Calls with no options send the discovered `X-API-KEY` and configured `X-INTERNAL-NAME`. `WithBearerToken` sends only `Authorization: Bearer <token>`. An empty token fails locally. The client returns bearer rejections to the caller without a service-only retry.
+
+`ListInventory(ctx, offset, limit)` uses a zero-based offset and a positive limit. It retains OWPROV's registration ID, `created` in Unix seconds, raw platform, and placement values. A nil placement pointer means the field was absent or null. An empty string is an explicit empty assignment.
+
+Use `errors.As(err, &httpErr)` with `var httpErr *owprov.HTTPError` to inspect the upstream HTTP status and, when present, OWPROV's numeric error code. An HTTP 404 is distinct from a discovery failure. Use `errors.Is(err, owprov.ErrMalformedResponse)` to detect an invalid success response. Deadline and cancellation errors preserve their context cause. With the default Fiber requester, a client deadline can return before the server observes cancellation. The context-aware transport work is tracked in [issue #35](https://github.com/routerarchitects/ow-common-mods/issues/35).
 
 ### Analytics (`servicerpc/analytics`)
 - `GetTimepoints(ctx, req)`

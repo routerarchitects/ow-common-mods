@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
 package common
 
 import (
@@ -7,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 
@@ -39,6 +45,18 @@ type discoveryResolver struct {
 	discovery *servicediscovery.Discovery
 }
 
+type pinnedResolver struct {
+	serviceName string
+	instance    ServiceInstance
+}
+
+func (r pinnedResolver) Resolve(serviceName string) (*ServiceInstance, error) {
+	if serviceName != r.serviceName {
+		return nil, apperror.New(apperror.CodeInvalidInput, "requested service does not match the pinned service")
+	}
+	return &r.instance, nil
+}
+
 func NewDiscoveryResolver(discovery *servicediscovery.Discovery) ServiceResolver {
 	return &discoveryResolver{discovery: discovery}
 }
@@ -48,7 +66,11 @@ func (r *discoveryResolver) Resolve(serviceName string) (*ServiceInstance, error
 		return nil, apperror.New(apperror.CodeInternal, "service discovery is not configured")
 	}
 
-	instance := r.discovery.Store().GetServiceInstances(serviceName)
+	store := r.discovery.Store()
+	if store == nil {
+		return nil, apperror.New(apperror.CodeInternal, "service discovery store is not configured")
+	}
+	instance := store.GetServiceInstances(serviceName)
 	if instance == nil {
 		return nil, apperror.New(apperror.CodeNotFound, "service instance not found")
 	}
@@ -163,11 +185,48 @@ func (s *ServiceRPCBase) Logger() *slog.Logger {
 	return s.logger
 }
 
+// Pin resolves one instance and returns an RPC base that keeps its endpoint
+// and key together for a bounded series of requests.
+func (s *ServiceRPCBase) Pin(serviceName string) (*ServiceRPCBase, error) {
+	if s == nil {
+		return nil, apperror.New(apperror.CodeInternal, "service rpc base is nil")
+	}
+	if strings.TrimSpace(serviceName) == "" {
+		return nil, apperror.New(apperror.CodeInvalidInput, "serviceName is required")
+	}
+	service, err := s.resolveService(serviceName)
+	if err != nil {
+		return nil, err
+	}
+	pinned := *s
+	pinned.resolver = pinnedResolver{serviceName: serviceName, instance: *service}
+	return &pinned, nil
+}
+
 // Send dispatches a request to the discovered service endpoint.
 //
 // The provided ctx must include timeout/deadline from the caller. This function
 // uses caller context as the single source of cancellation/timeout behavior.
 func (s *ServiceRPCBase) Send(ctx context.Context, method string, endpoint string, body io.Reader, serviceName string) (Response, error) {
+	return s.send(ctx, method, endpoint, body, serviceName, nil)
+}
+
+// SendPrivate dispatches a request to a discovered HTTPS private endpoint.
+// The default identity is the caller service. WithBearerToken selects user identity.
+func (s *ServiceRPCBase) SendPrivate(ctx context.Context, method, endpoint string, body io.Reader, serviceName string, opts ...CallOption) (Response, error) {
+	options := callOptions{}
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, apperror.New(apperror.CodeInvalidInput, "call option is nil")
+		}
+		if err := opt(&options); err != nil {
+			return nil, err
+		}
+	}
+	return s.send(ctx, method, endpoint, body, serviceName, &options)
+}
+
+func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body io.Reader, serviceName string, options *callOptions) (Response, error) {
 	if s == nil {
 		return nil, apperror.New(apperror.CodeInternal, "service rpc base is nil")
 	}
@@ -188,6 +247,18 @@ func (s *ServiceRPCBase) Send(ctx context.Context, method string, endpoint strin
 	if err != nil {
 		return nil, err
 	}
+	baseURL := strings.TrimSuffix(service.PrivateEndPoint, "/")
+	if options != nil {
+		parsed, err := url.Parse(service.PrivateEndPoint)
+		if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+			parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || strings.Contains(service.PrivateEndPoint, "#") {
+			return nil, apperror.New(apperror.CodeInternal, "discovered private endpoint must be an HTTPS URL without credentials, query, or fragment")
+		}
+		if !strings.HasPrefix(endpoint, "/") || strings.HasPrefix(endpoint, "//") {
+			return nil, apperror.New(apperror.CodeInvalidInput, "endpoint must be an absolute URL path")
+		}
+		baseURL = strings.TrimRight(baseURL, "/")
+	}
 
 	var rawBody []byte
 
@@ -199,17 +270,25 @@ func (s *ServiceRPCBase) Send(ctx context.Context, method string, endpoint strin
 		}
 	}
 
-	headers := map[string]string{
-		"X-API-KEY":       service.Key,
-		"X-INTERNAL-NAME": s.internalName,
+	headers := make(map[string]string, 3)
+	if options != nil && options.bearerToken != "" {
+		headers["Authorization"] = "Bearer " + options.bearerToken
+	} else {
+		headers["X-API-KEY"] = service.Key
+		headers["X-INTERNAL-NAME"] = s.internalName
 	}
 	if len(rawBody) > 0 {
 		headers[fiber.HeaderContentType] = fiber.MIMEApplicationJSON
 	}
 
-	url := strings.TrimSuffix(service.PrivateEndPoint, "/") + endpoint
-	resp, sendErr := s.requester.Send(ctx, method, url, headers, rawBody)
+	resp, sendErr := s.requester.Send(ctx, method, baseURL+endpoint, headers, rawBody)
 	if sendErr != nil {
+		if options != nil {
+			if resp != nil {
+				resp.Close()
+			}
+			return nil, privateRequestError(ctx, sendErr)
+		}
 		if errors.Is(sendErr, context.Canceled) || errors.Is(sendErr, context.DeadlineExceeded) {
 			return nil, apperror.WrapWithMeta(apperror.CodeTimeout, "request timeout", sendErr, map[string]any{
 				"endpoint":    endpoint,
@@ -226,10 +305,40 @@ func (s *ServiceRPCBase) Send(ctx context.Context, method string, endpoint strin
 	return resp, nil
 }
 
+func privateRequestError(ctx context.Context, err error) error {
+	if errors.Is(err, client.ErrTimeoutOrCancel) && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return apperror.Wrap(apperror.CodeTimeout, "private request canceled", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return apperror.Wrap(apperror.CodeTimeout, "private request deadline exceeded", context.DeadlineExceeded)
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return apperror.New(apperror.CodeTimeout, "private request timed out")
+	}
+	code := apperror.CodeOf(err)
+	if code == apperror.CodeUnknown {
+		code = apperror.CodeInternal
+	}
+	// A transport error can contain request or response details. Keep its code
+	// and use a fixed message to keep credentials out of error logs.
+	return apperror.New(code, "private request failed")
+}
+
 func (s *ServiceRPCBase) resolveService(serviceName string) (*ServiceInstance, error) {
 	if s.resolver == nil {
 		return nil, apperror.New(apperror.CodeInternal, "service resolver is not configured")
 	}
 
-	return s.resolver.Resolve(serviceName)
+	instance, err := s.resolver.Resolve(serviceName)
+	if err != nil {
+		return nil, err
+	}
+	if instance == nil {
+		return nil, apperror.New(apperror.CodeInternal, "service resolver returned no instance")
+	}
+	return instance, nil
 }
