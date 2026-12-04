@@ -696,3 +696,39 @@ func TestProvisioningRejectsMismatchedResponseIdentifiers(t *testing.T) {
 		t.Errorf("GetEntity expected ErrMalformedResponse for mismatched ID, got %v", err)
 	}
 }
+
+type requesterFunc func(context.Context, string, string, map[string]string, []byte) (common.Response, error)
+
+func (send requesterFunc) Send(ctx context.Context, method, url string, headers map[string]string, body []byte) (common.Response, error) {
+	return send(ctx, method, url, headers, body)
+}
+
+func TestProvisioningTransportErrorsNormalizeHTTPAndPreserveTimeout(t *testing.T) {
+	resolver := discoveredOWPROV(t, "https://owprov.local")
+
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode apperror.Code
+	}{
+		{name: "not found from requester maps to internal", err: apperror.New(apperror.CodeNotFound, "secret-url-detail"), wantCode: apperror.CodeInternal},
+		{name: "unauthorized from requester maps to internal", err: apperror.New(apperror.CodeUnauthorized, "secret-url-detail"), wantCode: apperror.CodeInternal},
+		{name: "forbidden from requester maps to internal", err: apperror.New(apperror.CodeForbidden, "secret-url-detail"), wantCode: apperror.CodeInternal},
+		{name: "invalid input from requester maps to internal", err: apperror.New(apperror.CodeInvalidInput, "secret-url-detail"), wantCode: apperror.CodeInternal},
+		{name: "timeout from requester stays timeout", err: apperror.New(apperror.CodeTimeout, "secret-url-detail"), wantCode: apperror.CodeTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := provisioningClient(t, resolver, requesterFunc(func(context.Context, string, string, map[string]string, []byte) (common.Response, error) {
+				return nil, tc.err
+			}))
+
+			_, err := client.GetInventory(context.Background(), "abcdef123456")
+			if apperror.CodeOf(err) != tc.wantCode {
+				t.Fatalf("expected %s, got %v", tc.wantCode, err)
+			}
+			if strings.Contains(err.Error(), "secret-url-detail") {
+				t.Fatalf("expected sanitized transport error message, got %v", err)
+			}
+		})
+	}
+}

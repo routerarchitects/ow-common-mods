@@ -393,13 +393,13 @@ func privateRequestError(ctx context.Context, err error) error {
 	if errors.As(err, &timeout) && timeout.Timeout() {
 		return apperror.New(apperror.CodeTimeout, "private request timed out")
 	}
-	code := apperror.CodeOf(err)
-	if code == apperror.CodeUnknown {
-		code = apperror.CodeInternal
+	if apperror.CodeOf(err) == apperror.CodeTimeout {
+		return apperror.New(apperror.CodeTimeout, "private request timed out")
 	}
-	// A transport error can contain request or response details. Keep its code
-	// and use a fixed message to keep credentials out of error logs.
-	return apperror.New(code, "private request failed")
+	// A transport error can contain request or response details. Normalize to
+	// CodeInternal with a fixed message so HTTP-specific codes only come from
+	// actual HTTP responses and credentials stay out of error logs.
+	return apperror.New(apperror.CodeInternal, "private request failed")
 }
 
 func (s *ServiceRPCBase) resolveService(serviceName string) (*ServiceInstance, error) {
