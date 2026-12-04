@@ -187,6 +187,9 @@ func (s *ServiceRPCBase) Logger() *slog.Logger {
 
 // Pin resolves one instance and returns an RPC base that keeps its endpoint
 // and key together for a bounded series of requests.
+//
+// Pinning provides endpoint and API-key consistency only. It does not provide
+// database snapshot isolation, automatic failover, or API-key refresh.
 func (s *ServiceRPCBase) Pin(serviceName string) (*ServiceRPCBase, error) {
 	if s == nil {
 		return nil, apperror.New(apperror.CodeInternal, "service rpc base is nil")
@@ -242,9 +245,15 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 	if strings.TrimSpace(serviceName) == "" {
 		return nil, apperror.New(apperror.CodeInvalidInput, "serviceName is required")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, contextDispatchError(ctx, err, endpoint, serviceName, options.privateHTTPS)
+	}
 
 	service, err := s.resolveService(serviceName)
 	if err != nil {
+		if options.privateHTTPS {
+			return nil, PrivateDiscoveryError(ctx, err)
+		}
 		return nil, err
 	}
 	requestURL := strings.TrimSuffix(service.PrivateEndPoint, "/") + endpoint
@@ -274,6 +283,10 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 	}
 	if len(rawBody) > 0 {
 		headers[fiber.HeaderContentType] = fiber.MIMEApplicationJSON
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, contextDispatchError(ctx, err, endpoint, serviceName, options.privateHTTPS)
 	}
 
 	resp, sendErr := s.requester.Send(ctx, method, requestURL, headers, rawBody)
@@ -312,15 +325,74 @@ func privateRequestURL(baseURL, endpoint string) (string, error) {
 	return strings.TrimRight(baseURL, "/") + endpoint, nil
 }
 
+func contextDispatchError(ctx context.Context, err error, endpoint, serviceName string, privateHTTPS bool) error {
+	if privateHTTPS {
+		return privateRequestError(ctx, err)
+	}
+	return apperror.WrapWithMeta(apperror.CodeTimeout, "request timeout", contextCauseError(ctx, err), map[string]any{
+		"endpoint":    endpoint,
+		"serviceName": serviceName,
+	})
+}
+
+func contextCauseError(ctx context.Context, err error) error {
+	if err == nil {
+		err = ctx.Err()
+	}
+	cause := context.Cause(ctx)
+	if cause == nil || errors.Is(err, cause) {
+		return err
+	}
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
+	// Preserve both the standard context sentinel and any custom context.Cause.
+	return fmt.Errorf("%w: %w", err, cause)
+}
+
+// PrivateDiscoveryError normalizes service discovery failures for private
+// service clients: timeout/cancellation and validation/internal codes are
+// preserved, while CodeNotFound or unknown resolver failures map to CodeInternal.
+func PrivateDiscoveryError(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return privateRequestError(ctx, ctx.Err())
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || apperror.CodeOf(err) == apperror.CodeTimeout {
+		if apperror.CodeOf(err) == apperror.CodeTimeout {
+			return err
+		}
+		return privateRequestError(ctx, err)
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return apperror.New(apperror.CodeTimeout, "service discovery timed out")
+	}
+	switch apperror.CodeOf(err) {
+	case apperror.CodeInvalidInput, apperror.CodeInternal:
+		return err
+	default:
+		// Reserve CodeNotFound for upstream HTTP 404 responses; discovery failures are internal.
+		return apperror.New(apperror.CodeInternal, fmt.Sprintf("service discovery failed: %s", err.Error()))
+	}
+}
+
 func privateRequestError(ctx context.Context, err error) error {
 	if errors.Is(err, client.ErrTimeoutOrCancel) && ctx.Err() != nil {
 		err = ctx.Err()
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
-		return apperror.Wrap(apperror.CodeTimeout, "private request canceled", context.Canceled)
+		cause := context.Canceled
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			cause = contextCauseError(ctx, ctx.Err())
+		}
+		return apperror.Wrap(apperror.CodeTimeout, "private request canceled", cause)
 	case errors.Is(err, context.DeadlineExceeded):
-		return apperror.Wrap(apperror.CodeTimeout, "private request deadline exceeded", context.DeadlineExceeded)
+		cause := context.DeadlineExceeded
+		if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			cause = contextCauseError(ctx, ctx.Err())
+		}
+		return apperror.Wrap(apperror.CodeTimeout, "private request deadline exceeded", cause)
 	}
 	var timeout net.Error
 	if errors.As(err, &timeout) && timeout.Timeout() {

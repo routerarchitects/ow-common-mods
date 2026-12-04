@@ -387,3 +387,288 @@ func TestProvisioningDeadlinePreservesContextError(t *testing.T) {
 		t.Fatalf("expected the caller's deadline cause, got %v", err)
 	}
 }
+
+func TestProvisioningDiscoveryFailureReturnsInternalAndPreservesTimeout(t *testing.T) {
+	requester, err := common.NewFiberRequester("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("discovery not found maps to internal for requests and Pin", func(t *testing.T) {
+		resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
+			return nil, apperror.New(apperror.CodeNotFound, "service instance not found")
+		})
+		client := provisioningClient(t, resolver, requester)
+
+		if _, err := client.Pin(); apperror.CodeOf(err) != apperror.CodeInternal {
+			t.Fatalf("Pin() expected CodeInternal, got %v", err)
+		}
+		if _, err := client.CountInventory(context.Background()); apperror.CodeOf(err) != apperror.CodeInternal {
+			t.Fatalf("CountInventory() expected CodeInternal, got %v", err)
+		}
+	})
+
+	t.Run("discovery timeout and cancellation errors are preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			err      error
+			expectIs error
+		}{
+			{name: "deadline exceeded", err: context.DeadlineExceeded, expectIs: context.DeadlineExceeded},
+			{name: "canceled", err: context.Canceled, expectIs: context.Canceled},
+			{name: "apperror timeout", err: apperror.New(apperror.CodeTimeout, "discovery timed out")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
+					return nil, tc.err
+				})
+				client := provisioningClient(t, resolver, requester)
+
+				if _, err := client.Pin(); apperror.CodeOf(err) != apperror.CodeTimeout || (tc.expectIs != nil && !errors.Is(err, tc.expectIs)) {
+					t.Fatalf("Pin() expected CodeTimeout (%v), got %v", tc.expectIs, err)
+				}
+				if _, err := client.CountInventory(context.Background()); apperror.CodeOf(err) != apperror.CodeTimeout || (tc.expectIs != nil && !errors.Is(err, tc.expectIs)) {
+					t.Fatalf("CountInventory() expected CodeTimeout (%v), got %v", tc.expectIs, err)
+				}
+			})
+		}
+	})
+}
+
+func TestProvisioningUpstream404ReturnsCodeNotFoundAcrossLookups(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"ErrorCode":4041,"ErrorDescription":"missing"}`)
+	}))
+	defer server.Close()
+	client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{name: "GetInventory", fn: func() error { _, err := client.GetInventory(ctx, "abcdef123456"); return err }},
+		{name: "GetVenue", fn: func() error { _, err := client.GetVenue(ctx, "venue-missing"); return err }},
+		{name: "GetEntity", fn: func() error { _, err := client.GetEntity(ctx, "entity-missing"); return err }},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			err := call.fn()
+			if apperror.CodeOf(err) != apperror.CodeNotFound {
+				t.Fatalf("expected CodeNotFound, got %v", err)
+			}
+			var upstream *owprov.HTTPError
+			if !errors.As(err, &upstream) || upstream.StatusCode != http.StatusNotFound || upstream.ErrorCode == nil || *upstream.ErrorCode != 4041 {
+				t.Fatalf("expected HTTP 404 with error code 4041, got %v", err)
+			}
+		})
+	}
+}
+
+func TestProvisioningCancellationBeforeDiscoveryDispatchAndInFlight(t *testing.T) {
+	t.Run("canceled before discovery skips discovery and http", func(t *testing.T) {
+		var discoveryCalls atomic.Int32
+		var httpCalls atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpCalls.Add(1)
+		}))
+		defer server.Close()
+		resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
+			discoveryCalls.Add(1)
+			return &common.ServiceInstance{Key: "k", PrivateEndPoint: server.URL}, nil
+		})
+		client := provisioningClient(t, resolver, tlsRequester(t, server))
+
+		customCause := errors.New("caller aborted scan")
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(customCause)
+
+		_, err := client.CountInventory(ctx)
+		if apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) || !errors.Is(err, customCause) {
+			t.Fatalf("expected CodeTimeout preserving context.Canceled and cause, got %v", err)
+		}
+		if discoveryCalls.Load() != 0 || httpCalls.Load() != 0 {
+			t.Fatalf("expected zero discovery/HTTP calls, got discovery=%d http=%d", discoveryCalls.Load(), httpCalls.Load())
+		}
+	})
+
+	t.Run("canceled during discovery skips http dispatch", func(t *testing.T) {
+		var httpCalls atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpCalls.Add(1)
+		}))
+		defer server.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
+			cancel()
+			return &common.ServiceInstance{Key: "k", PrivateEndPoint: server.URL}, nil
+		})
+		client := provisioningClient(t, resolver, tlsRequester(t, server))
+
+		_, err := client.CountInventory(ctx)
+		if apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected CodeTimeout preserving context.Canceled, got %v", err)
+		}
+		if httpCalls.Load() != 0 {
+			t.Fatalf("expected zero HTTP calls after mid-discovery cancellation, got %d", httpCalls.Load())
+		}
+	})
+
+	t.Run("canceled in-flight preserves context.Canceled", func(t *testing.T) {
+		arrived := make(chan struct{}, 1)
+		release := make(chan struct{})
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			arrived <- struct{}{}
+			<-release
+			fmt.Fprint(w, `{"count":0}`)
+		}))
+		defer server.Close()
+		defer close(release)
+		client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-arrived
+			cancel()
+		}()
+		_, err := client.CountInventory(ctx)
+		if apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected CodeTimeout preserving context.Canceled, got %v", err)
+		}
+	})
+}
+
+func TestProvisioningNormalizesSerialAndRejectsInvalidInputs(t *testing.T) {
+	t.Run("normalizes MAC-formatted and uppercase serials", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.RequestURI {
+			case "/api/v1/inventory/aabbccddeeff":
+				fmt.Fprint(w, `{"id":"registration-1","serialNumber":"AABBCCDDEEFF","created":1796209331,"platform":"AP"}`)
+			case "/api/v1/inventory/abcdef123456":
+				fmt.Fprint(w, `{"id":"registration-2","serialNumber":"abcdef123456","created":1796209331,"platform":"AP"}`)
+			default:
+				t.Errorf("unexpected requestURI = %q", r.RequestURI)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		for _, tc := range []struct {
+			input string
+			want  string
+		}{
+			{input: "aabbccddeeff", want: "aabbccddeeff"},
+			{input: "  AA:BB:CC:DD:EE:FF  ", want: "aabbccddeeff"},
+			{input: "AA-BB-CC-DD-EE-FF", want: "aabbccddeeff"},
+			{input: "AbCdEf123456", want: "abcdef123456"},
+		} {
+			record, err := client.GetInventory(ctx, tc.input)
+			if err != nil {
+				t.Fatalf("GetInventory(%q) unexpected error: %v", tc.input, err)
+			}
+			if record.SerialNumber != tc.want {
+				t.Fatalf("GetInventory(%q) returned SerialNumber=%q, want %s", tc.input, record.SerialNumber, tc.want)
+			}
+		}
+	})
+
+	t.Run("rejects invalid serials, pagination, and record IDs before discovery", func(t *testing.T) {
+		resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
+			t.Fatal("invalid inputs must fail before discovery")
+			return nil, nil
+		})
+		requester, err := common.NewFiberRequester("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := provisioningClient(t, resolver, requester)
+		ctx := context.Background()
+
+		for _, serial := range []string{"", "   ", "abcdef12345", "abcdef1234567", "abcdef12345g", "aabb.ccdd.eeff", "../abcdef123456", "aa bb cc dd ee ff", "::::::::::::"} {
+			if _, err := client.GetInventory(ctx, serial); apperror.CodeOf(err) != apperror.CodeInvalidInput {
+				t.Errorf("GetInventory(%q) expected CodeInvalidInput, got %v", serial, err)
+			}
+		}
+
+		for _, page := range []struct{ offset, limit int }{
+			{-1, 10},
+			{0, 0},
+			{0, -1},
+		} {
+			if _, err := client.ListInventory(ctx, page.offset, page.limit); apperror.CodeOf(err) != apperror.CodeInvalidInput {
+				t.Errorf("ListInventory(%d, %d) expected CodeInvalidInput, got %v", page.offset, page.limit, err)
+			}
+		}
+
+		for _, id := range []string{"", "   ", " entity-1", "entity-1 ", "entity 1", ".", "..", "a/b", `a\b`, "entity\n1", "entity\x001", "entity\x7f1"} {
+			if _, err := client.GetVenue(ctx, id); apperror.CodeOf(err) != apperror.CodeInvalidInput {
+				t.Errorf("GetVenue(%q) expected CodeInvalidInput, got %v", id, err)
+			}
+			if _, err := client.GetEntity(ctx, id); apperror.CodeOf(err) != apperror.CodeInvalidInput {
+				t.Errorf("GetEntity(%q) expected CodeInvalidInput, got %v", id, err)
+			}
+		}
+	})
+}
+
+func TestProvisioningEmptyPagesAndMalformedTaglist(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("offset") {
+		case "0":
+			fmt.Fprint(w, `{"taglist":[]}`)
+		case "1":
+			fmt.Fprint(w, `{"taglist":null}`)
+		case "2":
+			fmt.Fprint(w, `{}`)
+		default:
+			fmt.Fprint(w, `{"taglist":[null]}`)
+		}
+	}))
+	defer server.Close()
+	client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	page, err := client.ListInventory(ctx, 0, 10)
+	if err != nil || page == nil || len(page) != 0 {
+		t.Fatalf("expected non-nil empty page, got %#v, %v", page, err)
+	}
+	for _, offset := range []int{1, 2, 3} {
+		if _, err := client.ListInventory(ctx, offset, 10); !errors.Is(err, owprov.ErrMalformedResponse) || apperror.CodeOf(err) != apperror.CodeInternal {
+			t.Errorf("offset %d expected ErrMalformedResponse (CodeInternal), got %v", offset, err)
+		}
+	}
+}
+
+func TestProvisioningRejectsMismatchedResponseIdentifiers(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/inventory/abcdef123456":
+			fmt.Fprint(w, `{"id":"registration-1","serialNumber":"112233445566","created":1796209331,"platform":"AP"}`)
+		case "/api/v1/venue/venue-1":
+			fmt.Fprint(w, `{"id":"venue-other"}`)
+		case "/api/v1/entity/entity-1":
+			fmt.Fprint(w, `{"id":"entity-other"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if _, err := client.GetInventory(ctx, "abcdef123456"); !errors.Is(err, owprov.ErrMalformedResponse) {
+		t.Errorf("GetInventory expected ErrMalformedResponse for mismatched serial, got %v", err)
+	}
+	if _, err := client.GetVenue(ctx, "venue-1"); !errors.Is(err, owprov.ErrMalformedResponse) {
+		t.Errorf("GetVenue expected ErrMalformedResponse for mismatched ID, got %v", err)
+	}
+	if _, err := client.GetEntity(ctx, "entity-1"); !errors.Is(err, owprov.ErrMalformedResponse) {
+		t.Errorf("GetEntity expected ErrMalformedResponse for mismatched ID, got %v", err)
+	}
+}
