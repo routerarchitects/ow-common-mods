@@ -153,7 +153,7 @@ func (c *ProvisioningClient) getRecord(ctx context.Context, path, id string, res
 func validateRecordID(id string) error {
 	if id == "" || strings.TrimSpace(id) != id || id == "." || id == ".." ||
 		strings.ContainsAny(id, "/\\") ||
-		strings.ContainsFunc(id, func(r rune) bool { return r <= ' ' || r == 0x7f || unicode.IsControl(r) }) {
+		strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return apperror.New(apperror.CodeInvalidInput, "record identifier must be a non-empty path segment without whitespace or control characters")
 	}
 	return nil

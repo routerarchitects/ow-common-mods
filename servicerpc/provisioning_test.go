@@ -394,17 +394,19 @@ func TestProvisioningDiscoveryFailureReturnsInternalAndPreservesTimeout(t *testi
 		t.Fatal(err)
 	}
 
-	t.Run("discovery not found maps to internal for requests and Pin", func(t *testing.T) {
-		resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
-			return nil, apperror.New(apperror.CodeNotFound, "service instance not found")
-		})
-		client := provisioningClient(t, resolver, requester)
+	t.Run("discovery not found or invalid input maps to internal for requests and Pin", func(t *testing.T) {
+		for _, code := range []apperror.Code{apperror.CodeNotFound, apperror.CodeInvalidInput} {
+			resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
+				return nil, apperror.New(code, "resolver failure")
+			})
+			client := provisioningClient(t, resolver, requester)
 
-		if _, err := client.Pin(); apperror.CodeOf(err) != apperror.CodeInternal {
-			t.Fatalf("Pin() expected CodeInternal, got %v", err)
-		}
-		if _, err := client.CountInventory(context.Background()); apperror.CodeOf(err) != apperror.CodeInternal {
-			t.Fatalf("CountInventory() expected CodeInternal, got %v", err)
+			if _, err := client.Pin(); apperror.CodeOf(err) != apperror.CodeInternal {
+				t.Fatalf("Pin() for %s expected CodeInternal, got %v", code, err)
+			}
+			if _, err := client.CountInventory(context.Background()); apperror.CodeOf(err) != apperror.CodeInternal {
+				t.Fatalf("CountInventory() for %s expected CodeInternal, got %v", code, err)
+			}
 		}
 	})
 
@@ -490,6 +492,13 @@ func TestProvisioningCancellationBeforeDiscoveryDispatchAndInFlight(t *testing.T
 		}
 		if discoveryCalls.Load() != 0 || httpCalls.Load() != 0 {
 			t.Fatalf("expected zero discovery/HTTP calls, got discovery=%d http=%d", discoveryCalls.Load(), httpCalls.Load())
+		}
+
+		deadlineCtx, deadlineCancel := context.WithCancelCause(context.Background())
+		deadlineCancel(context.DeadlineExceeded)
+		_, deadlineErr := client.CountInventory(deadlineCtx)
+		if apperror.CodeOf(deadlineErr) != apperror.CodeTimeout || !errors.Is(deadlineErr, context.Canceled) || !errors.Is(deadlineErr, context.DeadlineExceeded) {
+			t.Fatalf("expected CodeTimeout preserving both context.Canceled and context.DeadlineExceeded, got %v", deadlineErr)
 		}
 	})
 
@@ -604,7 +613,7 @@ func TestProvisioningNormalizesSerialAndRejectsInvalidInputs(t *testing.T) {
 			}
 		}
 
-		for _, id := range []string{"", "   ", " entity-1", "entity-1 ", "entity 1", ".", "..", "a/b", `a\b`, "entity\n1", "entity\x001", "entity\x7f1"} {
+		for _, id := range []string{"", "   ", " entity-1", "entity-1 ", "entity 1", "entity\u00a01", ".", "..", "a/b", `a\b`, "entity\n1", "entity\x001", "entity\x7f1"} {
 			if _, err := client.GetVenue(ctx, id); apperror.CodeOf(err) != apperror.CodeInvalidInput {
 				t.Errorf("GetVenue(%q) expected CodeInvalidInput, got %v", id, err)
 			}

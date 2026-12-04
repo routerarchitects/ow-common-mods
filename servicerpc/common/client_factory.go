@@ -343,16 +343,13 @@ func contextCauseError(ctx context.Context, err error) error {
 	if cause == nil || errors.Is(err, cause) {
 		return err
 	}
-	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
-		return cause
-	}
 	// Preserve both the standard context sentinel and any custom context.Cause.
-	return fmt.Errorf("%w: %w", err, cause)
+	return errors.Join(err, cause)
 }
 
 // PrivateDiscoveryError normalizes service discovery failures for private
-// service clients: timeout/cancellation and validation/internal codes are
-// preserved, while CodeNotFound or unknown resolver failures map to CodeInternal.
+// service clients: timeout/cancellation and internal codes are preserved,
+// while CodeNotFound, CodeInvalidInput, or unknown resolver failures map to CodeInternal.
 func PrivateDiscoveryError(ctx context.Context, err error) error {
 	if ctx != nil && ctx.Err() != nil {
 		return privateRequestError(ctx, ctx.Err())
@@ -367,13 +364,11 @@ func PrivateDiscoveryError(ctx context.Context, err error) error {
 	if errors.As(err, &timeout) && timeout.Timeout() {
 		return apperror.New(apperror.CodeTimeout, "service discovery timed out")
 	}
-	switch apperror.CodeOf(err) {
-	case apperror.CodeInvalidInput, apperror.CodeInternal:
+	if apperror.CodeOf(err) == apperror.CodeInternal {
 		return err
-	default:
-		// Reserve CodeNotFound for upstream HTTP 404 responses; discovery failures are internal.
-		return apperror.New(apperror.CodeInternal, fmt.Sprintf("service discovery failed: %s", err.Error()))
 	}
+	// Reserve CodeNotFound for upstream HTTP 404 responses and CodeInvalidInput for caller validation.
+	return apperror.New(apperror.CodeInternal, fmt.Sprintf("service discovery failed: %s", err.Error()))
 }
 
 func privateRequestError(ctx context.Context, err error) error {

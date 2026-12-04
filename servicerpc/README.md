@@ -126,7 +126,7 @@ _ = record
 
 #### Pinning Limitations
 - `Pin()` captures one discovered OWPROV `ServiceInstance` (endpoint and API key) for a bounded series of requests.
-- Pinning provides **endpoint and API-key consistency** only. It does **not** provide database snapshot isolation across pages, automatic failover if the pinned instance becomes unhealthy, or automatic API-key refresh/rotation (start a new scan with a fresh `Pin()` if the instance fails or rotates keys).
+- Pinning provides **endpoint and API-key consistency** only. It does **not** provide database snapshot isolation across pages, automatic failover if the pinned instance becomes unhealthy, or automatic API-key refresh/rotation (call `Pin()` on the original unpinned client to start a new scan; calling `Pin()` on an already pinned client retains the same instance).
 
 ### Analytics (`servicerpc/analytics`)
 - `GetTimepoints(ctx, req)`
