@@ -4,7 +4,13 @@
 
 package owprov
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/routerarchitects/ra-common-mods/apperror"
+)
+
+const maxSerialNumberLength = 30
 
 // InventoryRecord contains the fields used to identify and place an OWPROV
 // registration. Placement pointers preserve explicit empty assignments.
@@ -28,12 +34,45 @@ type inventoryRecordResponse struct {
 }
 
 func (r *inventoryRecordResponse) registration() (InventoryRecord, error) {
-	if r == nil || strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.SerialNumber) == "" || r.Created <= 0 || r.Platform == nil {
+	if r == nil || strings.TrimSpace(r.ID) == "" || r.Created <= 0 || r.Platform == nil {
 		return InventoryRecord{}, malformedResponse("inventory record is missing its registration ID, serial number, creation time, or platform")
 	}
+	normalizedSerial, err := normalizeSerialNumber(r.SerialNumber)
+	if err != nil {
+		return InventoryRecord{}, malformedResponse("inventory record has an invalid serial number")
+	}
 	record := r.InventoryRecord
+	record.SerialNumber = normalizedSerial
 	record.Platform = *r.Platform
 	return record, nil
+}
+
+// normalizeSerialNumber normalizes and validates a device serial number using
+// OWPROV conventions: trim whitespace, strip ':' and '-', lowercase, and require
+// 1 to 30 hexadecimal characters.
+func normalizeSerialNumber(serial string) (string, error) {
+	trimmed := strings.TrimSpace(serial)
+	if trimmed == "" {
+		return "", apperror.New(apperror.CodeInvalidInput, "serial number is required")
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		switch {
+		case r == ':' || r == '-':
+			continue
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
+			b.WriteRune(r)
+		case r >= 'A' && r <= 'F':
+			b.WriteRune(r + ('a' - 'A'))
+		default:
+			return "", apperror.New(apperror.CodeInvalidInput, "serial number must be 1 to 30 hexadecimal characters")
+		}
+	}
+	if b.Len() == 0 || b.Len() > maxSerialNumberLength {
+		return "", apperror.New(apperror.CodeInvalidInput, "serial number must be 1 to 30 hexadecimal characters")
+	}
+	return b.String(), nil
 }
 
 // Venue contains the placement links used to resolve a venue's owner.

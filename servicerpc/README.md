@@ -113,7 +113,7 @@ _ = record
 - `WithBearerToken(token)` sends only `Authorization: Bearer <token>`. An empty, whitespace-containing, or control-character token fails locally with `apperror.CodeInvalidInput` before discovery. Bearer rejections (`401`/`403`) are returned to the caller without a service-only retry.
 
 #### Input Validation and Response Contracts
-- `GetInventory(ctx, serial, opts...)` trims whitespace, strips `:` and `-`, lowercases, and validates a 12-hex device serial (`apperror.CodeInvalidInput` on invalid input). Returned records are verified against the normalized serial.
+- `GetInventory(ctx, serial, opts...)` trims whitespace, strips `:` and `-`, lowercases, and validates a 1–30 hex device serial (`apperror.CodeInvalidInput` on invalid input). Both `GetInventory` and `ListInventory` normalize and validate returned `SerialNumber` values consistently (`ErrMalformedResponse` on invalid response serials).
 - `ListInventory(ctx, offset, limit, opts...)` requires a zero-based `offset >= 0` and `limit > 0` (`apperror.CodeInvalidInput` otherwise). Valid empty pages return a non-nil empty slice. Each record preserves OWPROV's registration ID, `created` in Unix seconds, raw `platform`, and placement pointers (`nil` = absent/null, `""` = explicit empty assignment).
 - `GetVenue(ctx, id, opts...)` and `GetEntity(ctx, id, opts...)` require non-empty path-safe record identifiers without whitespace, control characters, `/`, `\`, `.`, or `..` (`apperror.CodeInvalidInput` otherwise), and reject mismatched response IDs with `ErrMalformedResponse`.
 

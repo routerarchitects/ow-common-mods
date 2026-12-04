@@ -549,13 +549,17 @@ func TestProvisioningCancellationBeforeDiscoveryDispatchAndInFlight(t *testing.T
 }
 
 func TestProvisioningNormalizesSerialAndRejectsInvalidInputs(t *testing.T) {
-	t.Run("normalizes MAC-formatted and uppercase serials", func(t *testing.T) {
+	t.Run("normalizes MAC-formatted, uppercase, and 1-30 hex serials consistently", func(t *testing.T) {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.RequestURI {
+			case "/api/v1/inventory?limit=10&offset=0":
+				fmt.Fprint(w, `{"taglist":[{"id":"registration-1","serialNumber":"AABBCCDDEEFF","created":1796209331,"platform":"AP"},{"id":"registration-3","serialNumber":"0011223344556677","created":1796209332,"platform":"AP"}]}`)
 			case "/api/v1/inventory/aabbccddeeff":
 				fmt.Fprint(w, `{"id":"registration-1","serialNumber":"AABBCCDDEEFF","created":1796209331,"platform":"AP"}`)
 			case "/api/v1/inventory/abcdef123456":
 				fmt.Fprint(w, `{"id":"registration-2","serialNumber":"abcdef123456","created":1796209331,"platform":"AP"}`)
+			case "/api/v1/inventory/0011223344556677":
+				fmt.Fprint(w, `{"id":"registration-3","serialNumber":"0011223344556677","created":1796209332,"platform":"AP"}`)
 			default:
 				t.Errorf("unexpected requestURI = %q", r.RequestURI)
 				http.NotFound(w, r)
@@ -566,6 +570,14 @@ func TestProvisioningNormalizesSerialAndRejectsInvalidInputs(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 
+		page, err := client.ListInventory(ctx, 0, 10)
+		if err != nil || len(page) != 2 {
+			t.Fatalf("ListInventory() expected 2 records, got %+v, %v", page, err)
+		}
+		if page[0].SerialNumber != "aabbccddeeff" || page[1].SerialNumber != "0011223344556677" {
+			t.Fatalf("ListInventory() did not normalize serials consistently: %+v", page)
+		}
+
 		for _, tc := range []struct {
 			input string
 			want  string
@@ -574,6 +586,7 @@ func TestProvisioningNormalizesSerialAndRejectsInvalidInputs(t *testing.T) {
 			{input: "  AA:BB:CC:DD:EE:FF  ", want: "aabbccddeeff"},
 			{input: "AA-BB-CC-DD-EE-FF", want: "aabbccddeeff"},
 			{input: "AbCdEf123456", want: "abcdef123456"},
+			{input: "0011223344556677", want: "0011223344556677"},
 		} {
 			record, err := client.GetInventory(ctx, tc.input)
 			if err != nil {
@@ -597,7 +610,7 @@ func TestProvisioningNormalizesSerialAndRejectsInvalidInputs(t *testing.T) {
 		client := provisioningClient(t, resolver, requester)
 		ctx := context.Background()
 
-		for _, serial := range []string{"", "   ", "abcdef12345", "abcdef1234567", "abcdef12345g", "aabb.ccdd.eeff", "../abcdef123456", "aa bb cc dd ee ff", "::::::::::::"} {
+		for _, serial := range []string{"", "   ", strings.Repeat("a", 31), "abcdef12345g", "aabb.ccdd.eeff", "../abcdef123456", "aa bb cc dd ee ff", "::::::::::::"} {
 			if _, err := client.GetInventory(ctx, serial); apperror.CodeOf(err) != apperror.CodeInvalidInput {
 				t.Errorf("GetInventory(%q) expected CodeInvalidInput, got %v", serial, err)
 			}
@@ -633,6 +646,8 @@ func TestProvisioningEmptyPagesAndMalformedTaglist(t *testing.T) {
 			fmt.Fprint(w, `{"taglist":null}`)
 		case "2":
 			fmt.Fprint(w, `{}`)
+		case "3":
+			fmt.Fprint(w, `{"taglist":[{"id":"registration-1","serialNumber":"not-a-serial","created":1796209331,"platform":"AP"}]}`)
 		default:
 			fmt.Fprint(w, `{"taglist":[null]}`)
 		}
@@ -646,7 +661,7 @@ func TestProvisioningEmptyPagesAndMalformedTaglist(t *testing.T) {
 	if err != nil || page == nil || len(page) != 0 {
 		t.Fatalf("expected non-nil empty page, got %#v, %v", page, err)
 	}
-	for _, offset := range []int{1, 2, 3} {
+	for _, offset := range []int{1, 2, 3, 4} {
 		if _, err := client.ListInventory(ctx, offset, 10); !errors.Is(err, owprov.ErrMalformedResponse) || apperror.CodeOf(err) != apperror.CodeInternal {
 			t.Errorf("offset %d expected ErrMalformedResponse (CodeInternal), got %v", offset, err)
 		}

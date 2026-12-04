@@ -96,8 +96,8 @@ func (c *ProvisioningClient) ListInventory(ctx context.Context, offset, limit in
 }
 
 // GetInventory looks up an OWPROV registration by device serial number.
-// Serial numbers are normalized and validated according to OWPROV's 12-hex
-// canonical format (trimmed, ':' and '-' stripped, lowercased).
+// Serial numbers are normalized and validated according to OWPROV conventions
+// (trimmed, ':' and '-' stripped, lowercased, 1 to 30 hex characters).
 func (c *ProvisioningClient) GetInventory(ctx context.Context, serial string, opts ...common.CallOption) (InventoryRecord, error) {
 	normalizedSerial, err := normalizeSerialNumber(serial)
 	if err != nil {
@@ -111,11 +111,9 @@ func (c *ProvisioningClient) GetInventory(ctx context.Context, serial string, op
 	if err != nil {
 		return InventoryRecord{}, err
 	}
-	recordSerial, err := normalizeSerialNumber(record.SerialNumber)
-	if err != nil || recordSerial != normalizedSerial {
+	if record.SerialNumber != normalizedSerial {
 		return InventoryRecord{}, malformedResponse("inventory lookup returned an unexpected record")
 	}
-	record.SerialNumber = recordSerial
 	return record, nil
 }
 
@@ -157,31 +155,6 @@ func validateRecordID(id string) error {
 		return apperror.New(apperror.CodeInvalidInput, "record identifier must be a non-empty path segment without whitespace or control characters")
 	}
 	return nil
-}
-
-func normalizeSerialNumber(serial string) (string, error) {
-	trimmed := strings.TrimSpace(serial)
-	if trimmed == "" {
-		return "", apperror.New(apperror.CodeInvalidInput, "serial number is required")
-	}
-	var b strings.Builder
-	b.Grow(12)
-	for _, r := range trimmed {
-		switch {
-		case r == ':' || r == '-':
-			continue
-		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
-			b.WriteRune(r)
-		case r >= 'A' && r <= 'F':
-			b.WriteRune(r + ('a' - 'A'))
-		default:
-			return "", apperror.New(apperror.CodeInvalidInput, "serial number must be 12 hexadecimal characters")
-		}
-	}
-	if b.Len() != 12 {
-		return "", apperror.New(apperror.CodeInvalidInput, "serial number must be 12 hexadecimal characters")
-	}
-	return b.String(), nil
 }
 
 func (c *ProvisioningClient) get(ctx context.Context, endpoint string, result any, opts []common.CallOption) error {
