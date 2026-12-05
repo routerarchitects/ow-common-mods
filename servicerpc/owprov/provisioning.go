@@ -75,6 +75,34 @@ func (c *ProvisioningClient) ListInventory(ctx context.Context, offset, limit in
 		return nil, apperror.New(apperror.CodeInvalidInput, "inventory offset must be non-negative and limit must be positive")
 	}
 	query := url.Values{"offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}}
+	return c.listInventoryPage(ctx, query, opts)
+}
+
+// ListInventoryDelta reads one keyset-paginated inventory page after the given
+// serial cursor, optionally filtered by modifiedAfter (Unix seconds).
+// A valid empty page returns an empty slice.
+func (c *ProvisioningClient) ListInventoryDelta(ctx context.Context, after string, modifiedAfter int64, limit int, opts ...common.CallOption) ([]InventoryRecord, error) {
+	if limit <= 0 {
+		return nil, apperror.New(apperror.CodeInvalidInput, "inventory limit must be positive")
+	}
+	if modifiedAfter < 0 {
+		return nil, apperror.New(apperror.CodeInvalidInput, "inventory modifiedAfter must be non-negative")
+	}
+	query := url.Values{"limit": {strconv.Itoa(limit)}}
+	if after != "" {
+		normalizedAfter, err := normalizeSerialNumber(after)
+		if err != nil {
+			return nil, err
+		}
+		query.Set("after", normalizedAfter)
+	}
+	if modifiedAfter > 0 {
+		query.Set("modifiedAfter", strconv.FormatInt(modifiedAfter, 10))
+	}
+	return c.listInventoryPage(ctx, query, opts)
+}
+
+func (c *ProvisioningClient) listInventoryPage(ctx context.Context, query url.Values, opts []common.CallOption) ([]InventoryRecord, error) {
 	var response struct {
 		Records []*inventoryRecordResponse `json:"taglist"`
 	}

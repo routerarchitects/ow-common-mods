@@ -77,6 +77,7 @@ _ = timepoints
 - `(*ProvisioningClient).Pin() (*ProvisioningClient, error)`
 - `(*ProvisioningClient).CountInventory(ctx, opts...) (int64, error)`
 - `(*ProvisioningClient).ListInventory(ctx, offset, limit, opts...) ([]InventoryRecord, error)`
+- `(*ProvisioningClient).ListInventoryDelta(ctx, after, modifiedAfter, limit, opts...) ([]InventoryRecord, error)`
 - `(*ProvisioningClient).GetInventory(ctx, serial, opts...) (InventoryRecord, error)`
 - `(*ProvisioningClient).GetVenue(ctx, id, opts...) (Venue, error)`
 - `(*ProvisioningClient).GetEntity(ctx, id, opts...) (Entity, error)`
@@ -114,7 +115,8 @@ _ = record
 
 #### Input Validation and Response Contracts
 - `GetInventory(ctx, serial, opts...)` trims whitespace, strips `:` and `-`, lowercases, and validates a 1–30 hex device serial (`apperror.CodeInvalidInput` on invalid input). Both `GetInventory` and `ListInventory` normalize and validate returned `SerialNumber` values consistently (`ErrMalformedResponse` on invalid response serials).
-- `ListInventory(ctx, offset, limit, opts...)` requires a zero-based `offset >= 0` and `limit > 0` (`apperror.CodeInvalidInput` otherwise). Valid empty pages return a non-nil empty slice. Each record preserves OWPROV's registration ID, `created` in Unix seconds, raw `platform`, and placement pointers (`nil` = absent/null, `""` = explicit empty assignment).
+- `ListInventory(ctx, offset, limit, opts...)` requires a zero-based `offset >= 0` and `limit > 0` (`apperror.CodeInvalidInput` otherwise). Valid empty pages return a non-nil empty slice. Each record preserves OWPROV's registration ID, `created` and `modified` in Unix seconds, raw `platform`, and placement pointers (`nil` = absent/null, `""` = explicit empty assignment).
+- `ListInventoryDelta(ctx, after, modifiedAfter, limit, opts...)` uses keyset pagination with `limit > 0`, `modifiedAfter >= 0` (sent when `> 0`), and optional `after` normalized via the same 1–30 hex serial rule when non-empty.
 - `GetVenue(ctx, id, opts...)` and `GetEntity(ctx, id, opts...)` require non-empty path-safe record identifiers without whitespace, control characters, `/`, `\`, `.`, or `..` (`apperror.CodeInvalidInput` otherwise), and reject mismatched response IDs with `ErrMalformedResponse`.
 
 #### Error Contracts

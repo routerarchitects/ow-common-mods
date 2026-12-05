@@ -17,7 +17,8 @@ const maxSerialNumberLength = 30
 type InventoryRecord struct {
 	ID           string  `json:"id"`
 	SerialNumber string  `json:"serialNumber"`
-	Created      int64   `json:"created"` // OWPROV creation time in Unix seconds.
+	Created      int64   `json:"created"`  // OWPROV creation time in Unix seconds.
+	Modified     int64   `json:"modified"` // OWPROV last modification time in Unix seconds.
 	Platform     string  `json:"platform"`
 	DeviceType   string  `json:"deviceType"`
 	Venue        *string `json:"venue"`

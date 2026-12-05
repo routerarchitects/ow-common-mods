@@ -732,3 +732,64 @@ func TestProvisioningTransportErrorsNormalizeHTTPAndPreserveTimeout(t *testing.T
 		})
 	}
 }
+
+func TestProvisioningListInventoryDelta(t *testing.T) {
+	t.Run("sends after and modifiedAfter when provided and decodes Modified", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.RequestURI {
+			case "/api/v1/inventory?limit=200":
+				fmt.Fprint(w, `{"taglist":[{"id":"registration-1","serialNumber":"aabbccddeeff","created":1796209331,"modified":1796209400,"platform":"AP"}]}`)
+			case "/api/v1/inventory?after=aabbccddeeff&limit=200&modifiedAfter=1796209400":
+				fmt.Fprint(w, `{"taglist":[]}`)
+			default:
+				t.Errorf("unexpected requestURI = %q", r.RequestURI)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		page, err := client.ListInventoryDelta(ctx, "", 0, 200)
+		if err != nil || len(page) != 1 || page[0].Modified != 1796209400 {
+			t.Fatalf("expected one record with Modified=1796209400, got %+v, %v", page, err)
+		}
+
+		next, err := client.ListInventoryDelta(ctx, "  AA:BB:CC:DD:EE:FF  ", 1796209400, 200)
+		if err != nil || next == nil || len(next) != 0 {
+			t.Fatalf("expected empty non-nil delta page, got %#v, %v", next, err)
+		}
+	})
+
+	t.Run("rejects invalid limit, modifiedAfter, and after before discovery", func(t *testing.T) {
+		resolver := resolverFunc(func(string) (*common.ServiceInstance, error) {
+			t.Fatal("invalid delta inputs must fail before discovery")
+			return nil, nil
+		})
+		requester, err := common.NewFiberRequester("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := provisioningClient(t, resolver, requester)
+		ctx := context.Background()
+
+		for _, tc := range []struct {
+			name          string
+			after         string
+			modifiedAfter int64
+			limit         int
+		}{
+			{name: "zero limit", limit: 0},
+			{name: "negative limit", limit: -1},
+			{name: "negative modifiedAfter", modifiedAfter: -1, limit: 10},
+			{name: "invalid after serial", after: "not-hex!", limit: 10},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := client.ListInventoryDelta(ctx, tc.after, tc.modifiedAfter, tc.limit); apperror.CodeOf(err) != apperror.CodeInvalidInput {
+					t.Fatalf("expected CodeInvalidInput, got %v", err)
+				}
+			})
+		}
+	})
+}
