@@ -272,6 +272,64 @@ func TestSend_PreservesUnknownAppErrorFromRequester(t *testing.T) {
 	}
 }
 
+func TestSend_ChecksContextBeforeDiscoveryAndDispatch(t *testing.T) {
+	t.Run("pre-canceled context fails before discovery", func(t *testing.T) {
+		var resolves int
+		reqMock := &mockRequester{resp: &mockResponse{status: 200}}
+		base, err := NewServiceRPCBaseWithDeps(
+			resolverFunc(func(string) (*ServiceInstance, error) {
+				resolves++
+				return &ServiceInstance{Key: "k", PrivateEndPoint: "https://svc"}, nil
+			}),
+			reqMock,
+			"caller",
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatalf("unexpected constructor error: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := base.Send(ctx, http.MethodGet, "/x", nil, "owanalytics"); apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Send() expected CodeTimeout preserving context.Canceled, got %v", err)
+		}
+		if _, err := base.SendPrivate(ctx, http.MethodGet, "/x", nil, "owprov"); apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendPrivate() expected CodeTimeout preserving context.Canceled, got %v", err)
+		}
+		if resolves != 0 || reqMock.invocationCnt != 0 {
+			t.Fatalf("expected zero discovery/HTTP calls, got resolves=%d http=%d", resolves, reqMock.invocationCnt)
+		}
+	})
+
+	t.Run("discovery NotFound stays CodeNotFound for Send and maps to CodeInternal for SendPrivate", func(t *testing.T) {
+		reqMock := &mockRequester{resp: &mockResponse{status: 200}}
+		base, err := NewServiceRPCBaseWithDeps(
+			&mockResolver{err: apperror.New(apperror.CodeNotFound, "service instance not found")},
+			reqMock,
+			"caller",
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatalf("unexpected constructor error: %v", err)
+		}
+
+		if _, err := base.Send(context.Background(), http.MethodGet, "/x", nil, "owsec"); apperror.CodeOf(err) != apperror.CodeNotFound {
+			t.Fatalf("Send() expected backward-compatible CodeNotFound, got %v", err)
+		}
+		if _, err := base.SendPrivate(context.Background(), http.MethodGet, "/x", nil, "owprov"); apperror.CodeOf(err) != apperror.CodeInternal {
+			t.Fatalf("SendPrivate() expected CodeInternal, got %v", err)
+		}
+	})
+}
+
+type resolverFunc func(string) (*ServiceInstance, error)
+
+func (f resolverFunc) Resolve(serviceName string) (*ServiceInstance, error) {
+	return f(serviceName)
+}
+
 func TestNewDiscoveryResolver_ResolveValidation(t *testing.T) {
 	resolver := NewDiscoveryResolver(nil)
 	_, err := resolver.Resolve("svc")

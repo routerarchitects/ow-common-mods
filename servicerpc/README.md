@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+Copyright (c) 2025 Infernet Systems Pvt Ltd
+Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+-->
+
 # servicerpc
 
 `servicerpc` provides service-to-service clients built on:
@@ -8,6 +14,7 @@
 The module currently exposes:
 - `AnalyticsClient` for `owanalytics`
 - `SecurityClient` for `owsec`
+- `ProvisioningClient` for `owprov`
 
 ## Core Design
 
@@ -61,6 +68,67 @@ _ = timepoints
 - `NewServiceRpc(discovery, cfg, logger) (*ServiceRpc, error)`
 - `(*ServiceRpc).AnalyticsClient()`
 - `(*ServiceRpc).SecurityClient()`
+- `(*ServiceRpc).ProvisioningClient()`
+- `WithBearerToken(token)`
+
+### Provisioning (`servicerpc/owprov`)
+
+`ProvisioningClient` exposes:
+- `(*ProvisioningClient).Pin() (*ProvisioningClient, error)`
+- `(*ProvisioningClient).CountInventory(ctx, opts...) (int64, error)`
+- `(*ProvisioningClient).ListInventory(ctx, offset, limit, opts...) ([]InventoryRecord, error)`
+- `(*ProvisioningClient).ListInventoryDelta(ctx, after, modifiedAfter, limit, opts...) ([]InventoryRecord, error)`
+- `(*ProvisioningClient).GetInventory(ctx, serial, opts...) (InventoryRecord, error)`
+- `(*ProvisioningClient).GetVenue(ctx, id, opts...) (Venue, error)`
+- `(*ProvisioningClient).GetEntity(ctx, id, opts...) (Entity, error)`
+
+All requests use the discovered OWPROV private HTTPS endpoint. Use an OWPROV build that includes the private authentication and `SYSTEM` inventory fix (`142d763`).
+
+```go
+client, err := rpc.ProvisioningClient()
+if err != nil {
+    return err
+}
+
+// Resolve one instance for the duration of a scan.
+scan, err := client.Pin()
+if err != nil {
+    return err
+}
+count, err := scan.CountInventory(ctx)
+if err != nil {
+    return err
+}
+
+// Pass a raw token when performing an individual lookup for a user.
+record, err := client.GetInventory(ctx, serial, servicerpc.WithBearerToken(token))
+if err != nil {
+    return err
+}
+_ = count
+_ = record
+```
+
+#### Authentication and Delegation
+- Calls with no options send the discovered `X-API-KEY` and configured `X-INTERNAL-NAME`.
+- `WithBearerToken(token)` sends only `Authorization: Bearer <token>`. An empty, whitespace-containing, or control-character token fails locally with `apperror.CodeInvalidInput` before discovery. Bearer rejections (`401`/`403`) are returned to the caller without a service-only retry.
+
+#### Input Validation and Response Contracts
+- `GetInventory(ctx, serial, opts...)` trims whitespace, strips `:` and `-`, lowercases, and validates a 1–30 hex device serial (`apperror.CodeInvalidInput` on invalid input). Both `GetInventory` and `ListInventory` normalize and validate returned `SerialNumber` values consistently (`ErrMalformedResponse` on invalid response serials).
+- `ListInventory(ctx, offset, limit, opts...)` requires a zero-based `offset >= 0` and `limit > 0` (`apperror.CodeInvalidInput` otherwise). Valid empty pages return a non-nil empty slice. Each record preserves OWPROV's registration ID, `created` and `modified` in Unix seconds, raw `platform`, and placement pointers (`nil` = absent/null, `""` = explicit empty assignment).
+- `ListInventoryDelta(ctx, after, modifiedAfter, limit, opts...)` uses keyset pagination with `limit > 0`, `modifiedAfter >= 0` (sent when `> 0`), and optional `after` normalized via the same 1–30 hex serial rule when non-empty.
+- `GetVenue(ctx, id, opts...)` and `GetEntity(ctx, id, opts...)` require non-empty path-safe record identifiers without whitespace, control characters, `/`, `\`, `.`, or `..` (`apperror.CodeInvalidInput` otherwise), and reject mismatched response IDs with `ErrMalformedResponse`.
+
+#### Error Contracts
+- **Context cancellation & deadlines:** `ctx.Err()` is checked before service discovery and before HTTP dispatch. Cancellation and deadline errors return `apperror.CodeTimeout` and preserve `context.Canceled` / `context.DeadlineExceeded` (and any `context.Cause`). With the default Fiber requester, a client deadline can return before the server observes cancellation; context-aware transport work is tracked in [issue #35](https://github.com/routerarchitects/ow-common-mods/issues/35).
+- **Discovery vs. upstream 404:** OWPROV service discovery failures (including no registered instance) return `apperror.CodeInternal`, while preserving timeout/cancellation errors. `apperror.CodeNotFound` is reserved for actual upstream HTTP `404` responses.
+- **Upstream HTTP failures:** Inspect `*owprov.HTTPError` via `errors.As(err, &httpErr)` for `StatusCode` and optional OWPROV `ErrorCode` (`400` -> `CodeInvalidInput`, `401` -> `CodeUnauthorized`, `403` -> `CodeForbidden`, `404` -> `CodeNotFound`, `408`/`504` -> `CodeTimeout`, others -> `CodeInternal`).
+- **Malformed responses:** Non-200 `2xx` statuses, invalid JSON, missing required registration fields, mismatched IDs/serials, or missing `count` / `taglist` fields return `apperror.CodeInternal` wrapping `owprov.ErrMalformedResponse`. For some delegated role combinations OWPROV can return an empty `taglist` to a count request, which returns `ErrMalformedResponse`.
+- **Known upstream risk:** OWPROV database query failures on inventory count/list endpoints can return HTTP `200` with `{"count": 0}` or `{"taglist": []}` instead of an error; tracked in [ra-wlan-cloud-owprov#159](https://github.com/routerarchitects/ra-wlan-cloud-owprov/issues/159).
+
+#### Pinning Limitations
+- `Pin()` captures one discovered OWPROV `ServiceInstance` (endpoint and API key) for a bounded series of requests.
+- Pinning provides **endpoint and API-key consistency** only. It does **not** provide database snapshot isolation across pages, automatic failover if the pinned instance becomes unhealthy, or automatic API-key refresh/rotation (call `Pin()` on the original unpinned client to start a new scan; calling `Pin()` on an already pinned client retains the same instance).
 
 ### Analytics (`servicerpc/analytics`)
 - `GetTimepoints(ctx, req)`
@@ -83,7 +151,9 @@ _ = timepoints
 ### Common transport (`servicerpc/common`)
 - `NewServiceRPCBase(...)`
 - `NewServiceRPCBaseWithDeps(...)`
+- `(*ServiceRPCBase).Pin(...)`
 - `(*ServiceRPCBase).Send(...)`
+- `(*ServiceRPCBase).SendPrivate(...)`
 - `(*ServiceRPCBase).Logger()`
 
 ## Extension Points
