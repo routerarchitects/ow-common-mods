@@ -75,11 +75,12 @@ func (c *ProvisioningClient) ListInventory(ctx context.Context, offset, limit in
 		return nil, apperror.New(apperror.CodeInvalidInput, "inventory offset must be non-negative and limit must be positive")
 	}
 	query := url.Values{"offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}}
-	return c.listInventoryPage(ctx, query, opts)
+	return c.listInventoryPage(ctx, query, nil, opts)
 }
 
 // ListInventoryDelta reads one keyset-paginated inventory page after the given
-// serial cursor, optionally filtered by modifiedAfter (Unix seconds).
+// serial cursor. A positive modifiedAfter includes records modified at or after
+// that Unix timestamp in seconds. Zero starts an unfiltered traversal.
 // A valid empty page returns an empty slice.
 func (c *ProvisioningClient) ListInventoryDelta(ctx context.Context, after string, modifiedAfter int64, limit int, opts ...common.CallOption) ([]InventoryRecord, error) {
 	if limit <= 0 {
@@ -88,7 +89,10 @@ func (c *ProvisioningClient) ListInventoryDelta(ctx context.Context, after strin
 	if modifiedAfter < 0 {
 		return nil, apperror.New(apperror.CodeInvalidInput, "inventory modifiedAfter must be non-negative")
 	}
-	query := url.Values{"limit": {strconv.Itoa(limit)}}
+	query := url.Values{
+		"limit":         {strconv.Itoa(limit)},
+		"modifiedAfter": {strconv.FormatInt(modifiedAfter, 10)},
+	}
 	if after != "" {
 		normalizedAfter, err := normalizeSerialNumber(after)
 		if err != nil {
@@ -96,13 +100,10 @@ func (c *ProvisioningClient) ListInventoryDelta(ctx context.Context, after strin
 		}
 		query.Set("after", normalizedAfter)
 	}
-	if modifiedAfter > 0 {
-		query.Set("modifiedAfter", strconv.FormatInt(modifiedAfter, 10))
-	}
-	return c.listInventoryPage(ctx, query, opts)
+	return c.listInventoryPage(ctx, query, &modifiedAfter, opts)
 }
 
-func (c *ProvisioningClient) listInventoryPage(ctx context.Context, query url.Values, opts []common.CallOption) ([]InventoryRecord, error) {
+func (c *ProvisioningClient) listInventoryPage(ctx context.Context, query url.Values, modifiedAfter *int64, opts []common.CallOption) ([]InventoryRecord, error) {
 	var response struct {
 		Records []*inventoryRecordResponse `json:"taglist"`
 	}
@@ -117,6 +118,9 @@ func (c *ProvisioningClient) listInventoryPage(ctx context.Context, query url.Va
 		record, err := row.registration()
 		if err != nil {
 			return nil, err
+		}
+		if modifiedAfter != nil && (row.Modified == nil || record.Modified < *modifiedAfter) {
+			return nil, malformedResponse("inventory delta record has a missing or invalid modification time")
 		}
 		records[i] = record
 	}

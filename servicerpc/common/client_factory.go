@@ -245,8 +245,8 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 	if strings.TrimSpace(serviceName) == "" {
 		return nil, apperror.New(apperror.CodeInvalidInput, "serviceName is required")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, contextDispatchError(ctx, err, endpoint, serviceName, options.privateHTTPS)
+	if err := ctx.Err(); options.privateHTTPS && err != nil {
+		return nil, privateRequestError(ctx, err)
 	}
 
 	service, err := s.resolveService(serviceName)
@@ -285,8 +285,8 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 		headers[fiber.HeaderContentType] = fiber.MIMEApplicationJSON
 	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, contextDispatchError(ctx, err, endpoint, serviceName, options.privateHTTPS)
+	if err := ctx.Err(); options.privateHTTPS && err != nil {
+		return nil, privateRequestError(ctx, err)
 	}
 
 	resp, sendErr := s.requester.Send(ctx, method, requestURL, headers, rawBody)
@@ -323,16 +323,6 @@ func privateRequestURL(baseURL, endpoint string) (string, error) {
 		return "", apperror.New(apperror.CodeInvalidInput, "endpoint must be an absolute URL path")
 	}
 	return strings.TrimRight(baseURL, "/") + endpoint, nil
-}
-
-func contextDispatchError(ctx context.Context, err error, endpoint, serviceName string, privateHTTPS bool) error {
-	if privateHTTPS {
-		return privateRequestError(ctx, err)
-	}
-	return apperror.WrapWithMeta(apperror.CodeTimeout, "request timeout", contextCauseError(ctx, err), map[string]any{
-		"endpoint":    endpoint,
-		"serviceName": serviceName,
-	})
 }
 
 func contextCauseError(ctx context.Context, err error) error {
@@ -372,7 +362,7 @@ func PrivateDiscoveryError(ctx context.Context, err error) error {
 }
 
 func privateRequestError(ctx context.Context, err error) error {
-	if errors.Is(err, client.ErrTimeoutOrCancel) && ctx.Err() != nil {
+	if ctx != nil && errors.Is(err, client.ErrTimeoutOrCancel) && ctx.Err() != nil {
 		err = ctx.Err()
 	}
 	switch {

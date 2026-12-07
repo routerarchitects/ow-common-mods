@@ -734,10 +734,14 @@ func TestProvisioningTransportErrorsNormalizeHTTPAndPreserveTimeout(t *testing.T
 }
 
 func TestProvisioningListInventoryDelta(t *testing.T) {
-	t.Run("sends after and modifiedAfter when provided and decodes Modified", func(t *testing.T) {
+	t.Run("sends a fixed watermark including on the first bootstrap page", func(t *testing.T) {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.RequestURI {
-			case "/api/v1/inventory?limit=200":
+			case "/api/v1/inventory?limit=200&modifiedAfter=0":
+				fmt.Fprint(w, `{"taglist":[{"id":"registration-1","serialNumber":"aabbccddeeff","created":1796209331,"modified":0,"platform":"AP"}]}`)
+			case "/api/v1/inventory?after=aabbccddeeff&limit=200&modifiedAfter=0":
+				fmt.Fprint(w, `{"taglist":[]}`)
+			case "/api/v1/inventory?limit=200&modifiedAfter=1796209400":
 				fmt.Fprint(w, `{"taglist":[{"id":"registration-1","serialNumber":"aabbccddeeff","created":1796209331,"modified":1796209400,"platform":"AP"}]}`)
 			case "/api/v1/inventory?after=aabbccddeeff&limit=200&modifiedAfter=1796209400":
 				fmt.Fprint(w, `{"taglist":[]}`)
@@ -751,7 +755,16 @@ func TestProvisioningListInventoryDelta(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 
-		page, err := client.ListInventoryDelta(ctx, "", 0, 200)
+		bootstrap, err := client.ListInventoryDelta(ctx, "", 0, 200)
+		if err != nil || len(bootstrap) != 1 || bootstrap[0].Modified != 0 {
+			t.Fatalf("expected one legacy record with Modified=0, got %+v, %v", bootstrap, err)
+		}
+		end, err := client.ListInventoryDelta(ctx, bootstrap[0].SerialNumber, 0, 200)
+		if err != nil || end == nil || len(end) != 0 {
+			t.Fatalf("expected empty non-nil bootstrap continuation, got %#v, %v", end, err)
+		}
+
+		page, err := client.ListInventoryDelta(ctx, "", 1796209400, 200)
 		if err != nil || len(page) != 1 || page[0].Modified != 1796209400 {
 			t.Fatalf("expected one record with Modified=1796209400, got %+v, %v", page, err)
 		}
@@ -792,4 +805,59 @@ func TestProvisioningListInventoryDelta(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestProvisioningInventoryModificationTime(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		field         string
+		modifiedAfter int64
+		wantModified  int64
+		validDelta    bool
+		validLegacy   bool
+	}{
+		{name: "missing", validLegacy: true},
+		{name: "null", field: `,"modified":null`, validLegacy: true},
+		{name: "negative", field: `,"modified":-1`, wantModified: -1, validLegacy: true},
+		{name: "zero below watermark", field: `,"modified":0`, modifiedAfter: 1, validLegacy: true},
+		{name: "positive below watermark", field: `,"modified":9`, modifiedAfter: 10, wantModified: 9, validLegacy: true},
+		{name: "after watermark", field: `,"modified":11`, modifiedAfter: 10, wantModified: 11, validDelta: true, validLegacy: true},
+		{name: "string", field: `,"modified":"10"`},
+		{name: "fractional", field: `,"modified":10.5`},
+		{name: "overflow", field: `,"modified":9223372036854775808`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"id":"registration-1","serialNumber":"aabbccddeeff","created":10,"platform":"AP"` + tc.field + `}`
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/inventory/aabbccddeeff" {
+					fmt.Fprint(w, payload)
+					return
+				}
+				fmt.Fprintf(w, `{"taglist":[{"id":"registration-0","serialNumber":"11","created":10,"platform":"AP","modified":11},%s]}`, payload)
+			}))
+			defer server.Close()
+			client := provisioningClient(t, discoveredOWPROV(t, server.URL), tlsRequester(t, server))
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			page, err := client.ListInventoryDelta(ctx, "", tc.modifiedAfter, 2)
+			if tc.validDelta {
+				if err != nil || len(page) != 2 || page[1].Modified != tc.wantModified {
+					t.Fatalf("delta page = %+v, %v", page, err)
+				}
+			} else if page != nil || !errors.Is(err, owprov.ErrMalformedResponse) || apperror.CodeOf(err) != apperror.CodeInternal {
+				t.Fatalf("expected no delta page and malformed response, got %+v, %v", page, err)
+			}
+
+			page, listErr := client.ListInventory(ctx, 0, 2)
+			row, getErr := client.GetInventory(ctx, "aabbccddeeff")
+			if tc.validLegacy {
+				if listErr != nil || len(page) != 2 || page[1].Modified != tc.wantModified || getErr != nil || row.Modified != tc.wantModified {
+					t.Fatalf("legacy list = %+v, %v; lookup = %+v, %v", page, listErr, row, getErr)
+				}
+			} else if !errors.Is(listErr, owprov.ErrMalformedResponse) || !errors.Is(getErr, owprov.ErrMalformedResponse) {
+				t.Fatalf("expected malformed legacy responses, got list %v and lookup %v", listErr, getErr)
+			}
+		})
+	}
 }

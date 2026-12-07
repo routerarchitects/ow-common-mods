@@ -32,6 +32,7 @@ type InventoryRecord struct {
 type inventoryRecordResponse struct {
 	InventoryRecord
 	Platform *string `json:"platform"`
+	Modified *int64  `json:"modified"`
 }
 
 func (r *inventoryRecordResponse) registration() (InventoryRecord, error) {
@@ -45,6 +46,9 @@ func (r *inventoryRecordResponse) registration() (InventoryRecord, error) {
 	record := r.InventoryRecord
 	record.SerialNumber = normalizedSerial
 	record.Platform = *r.Platform
+	if r.Modified != nil {
+		record.Modified = *r.Modified
+	}
 	return record, nil
 }
 

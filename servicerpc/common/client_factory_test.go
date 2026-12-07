@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
 package common
 
 import (
@@ -12,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofiber/fiber/v3/client"
 	"github.com/routerarchitects/ow-common-mods/servicediscovery"
 	"github.com/routerarchitects/ra-common-mods/apperror"
 )
@@ -272,7 +277,7 @@ func TestSend_PreservesUnknownAppErrorFromRequester(t *testing.T) {
 	}
 }
 
-func TestSend_ChecksContextBeforeDiscoveryAndDispatch(t *testing.T) {
+func TestSendPrivate_ChecksContextBeforeDiscovery(t *testing.T) {
 	t.Run("pre-canceled context fails before discovery", func(t *testing.T) {
 		var resolves int
 		reqMock := &mockRequester{resp: &mockResponse{status: 200}}
@@ -292,14 +297,14 @@ func TestSend_ChecksContextBeforeDiscoveryAndDispatch(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		if _, err := base.Send(ctx, http.MethodGet, "/x", nil, "owanalytics"); apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) {
-			t.Fatalf("Send() expected CodeTimeout preserving context.Canceled, got %v", err)
-		}
 		if _, err := base.SendPrivate(ctx, http.MethodGet, "/x", nil, "owprov"); apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) {
 			t.Fatalf("SendPrivate() expected CodeTimeout preserving context.Canceled, got %v", err)
 		}
 		if resolves != 0 || reqMock.invocationCnt != 0 {
 			t.Fatalf("expected zero discovery/HTTP calls, got resolves=%d http=%d", resolves, reqMock.invocationCnt)
+		}
+		if _, err := base.Send(ctx, http.MethodGet, "/x", nil, "owanalytics"); err != nil || resolves != 1 || reqMock.invocationCnt != 1 {
+			t.Fatalf("legacy Send() expected to delegate cancellation to the requester, got resolves=%d http=%d error=%v", resolves, reqMock.invocationCnt, err)
 		}
 	})
 
@@ -322,6 +327,13 @@ func TestSend_ChecksContextBeforeDiscoveryAndDispatch(t *testing.T) {
 			t.Fatalf("SendPrivate() expected CodeInternal, got %v", err)
 		}
 	})
+}
+
+func TestPrivateDiscoveryErrorWithoutContext(t *testing.T) {
+	err := PrivateDiscoveryError(nil, errors.Join(context.Canceled, client.ErrTimeoutOrCancel))
+	if apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected CodeTimeout preserving context.Canceled, got %v", err)
+	}
 }
 
 type resolverFunc func(string) (*ServiceInstance, error)
