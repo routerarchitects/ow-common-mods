@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+Copyright (c) 2025 Infernet Systems Pvt Ltd
+Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+-->
+
 # servicerpc
 
 `servicerpc` provides service-to-service clients built on:
@@ -8,6 +14,7 @@
 The module currently exposes:
 - `AnalyticsClient` for `owanalytics`
 - `SecurityClient` for `owsec`
+- `ProvisioningClient` for `owprov`
 
 ## Core Design
 
@@ -61,6 +68,83 @@ _ = timepoints
 - `NewServiceRpc(discovery, cfg, logger) (*ServiceRpc, error)`
 - `(*ServiceRpc).AnalyticsClient()`
 - `(*ServiceRpc).SecurityClient()`
+- `(*ServiceRpc).ProvisioningClient()`
+- `WithBearerToken(token)`
+
+### Provisioning (`servicerpc/owprov`)
+
+`ProvisioningClient` exposes:
+- `(*ProvisioningClient).Pin() (*ProvisioningClient, error)`
+- `(*ProvisioningClient).CountInventory(ctx, opts...) (int64, error)`
+- `(*ProvisioningClient).ListInventory(ctx, offset, limit, opts...) ([]InventoryRecord, error)`
+- `(*ProvisioningClient).ListInventoryDelta(ctx, after, modifiedAfter, limit, opts...) ([]InventoryRecord, error)`
+- `(*ProvisioningClient).GetInventory(ctx, serial, opts...) (InventoryRecord, error)`
+- `(*ProvisioningClient).GetVenue(ctx, id, opts...) (Venue, error)`
+- `(*ProvisioningClient).GetEntity(ctx, id, opts...) (Entity, error)`
+
+All requests use the discovered OWPROV private HTTPS endpoint. Use an OWPROV build that includes the private authentication and `SYSTEM` inventory fix (`142d763`).
+
+```go
+client, err := rpc.ProvisioningClient()
+if err != nil {
+    return err
+}
+
+// Resolve one instance for the duration of a scan.
+scan, err := client.Pin()
+if err != nil {
+    return err
+}
+count, err := scan.CountInventory(ctx)
+if err != nil {
+    return err
+}
+
+// Pass a raw token when performing an individual lookup for a user.
+record, err := client.GetInventory(ctx, serial, servicerpc.WithBearerToken(token))
+if err != nil {
+    return err
+}
+_ = count
+_ = record
+```
+
+#### Authentication and Delegation
+- Calls with no options send the discovered `X-API-KEY` and configured `X-INTERNAL-NAME`.
+- `WithBearerToken(token)` sends only `Authorization: Bearer <token>`. An empty, whitespace-containing, or control-character token fails locally with `apperror.CodeInvalidInput` before discovery. Bearer rejections (`401`/`403`) are returned to the caller without a service-only retry.
+
+#### Input Validation and Response Contracts
+- `GetInventory(ctx, serial, opts...)` trims whitespace, strips `:` and `-`, lowercases, and validates a 1–30 hex device serial (`apperror.CodeInvalidInput` on invalid input). Both `GetInventory` and `ListInventory` normalize and validate returned `SerialNumber` values consistently (`ErrMalformedResponse` on invalid response serials).
+- `ListInventory(ctx, offset, limit, opts...)` requires a zero-based `offset >= 0` and `limit > 0` (`apperror.CodeInvalidInput` otherwise). Valid empty pages return a non-nil empty slice. Each record preserves OWPROV's registration ID, `created` and `modified` in Unix seconds, raw `platform`, and placement pointers (`nil` = absent/null, `""` = explicit empty assignment).
+- `ListInventoryDelta(ctx, after, modifiedAfter, limit, opts...)` sends `modifiedAfter` on every page. Start with `after=""` and `modifiedAfter=0` for an unfiltered bootstrap, or use a positive Unix timestamp in seconds for an inclusive lower bound. Keep the watermark fixed across the traversal and pass the last record's serial as the next `after` cursor. OWPROV sorts by serial number ascending. `limit` must be positive and a non-empty `after` follows the same 1–30 hex serial rule.
+- Delta records must include an integer `modified` at or above the requested watermark. A zero-watermark scan accepts an explicit zero for legacy rows. A malformed row causes the entire page to fail with `ErrMalformedResponse`. Legacy offset listings and individual lookups continue to decode absent or null `modified` as zero.
+- `GetVenue(ctx, id, opts...)` and `GetEntity(ctx, id, opts...)` require non-empty path-safe record identifiers without whitespace, control characters, `/`, `\`, `.`, or `..` (`apperror.CodeInvalidInput` otherwise), and reject mismatched response IDs with `ErrMalformedResponse`.
+
+#### Error Contracts
+- **Context cancellation & deadlines:** `ctx.Err()` is checked before service discovery and before HTTP dispatch. Cancellation and deadline errors return `apperror.CodeTimeout` and preserve `context.Canceled` / `context.DeadlineExceeded` (and any `context.Cause`). With the default Fiber requester, a client deadline can return before the server observes cancellation; context-aware transport work is tracked in [issue #35](https://github.com/routerarchitects/ow-common-mods/issues/35).
+- **Discovery vs. upstream 404:** OWPROV service discovery failures (including no registered instance) return `apperror.CodeInternal`, while preserving timeout/cancellation errors. `apperror.CodeNotFound` is reserved for actual upstream HTTP `404` responses.
+- **Upstream HTTP failures:** Inspect `*owprov.HTTPError` via `errors.As(err, &httpErr)` for `StatusCode` and optional OWPROV `ErrorCode` (`400` -> `CodeInvalidInput`, `401` -> `CodeUnauthorized`, `403` -> `CodeForbidden`, `404` -> `CodeNotFound`, `408`/`504` -> `CodeTimeout`, others -> `CodeInternal`).
+- **Malformed responses:** Non-200 `2xx` statuses, invalid JSON, missing required registration fields, mismatched IDs/serials, or missing `count` / `taglist` fields return `apperror.CodeInternal` wrapping `owprov.ErrMalformedResponse`. For some delegated role combinations OWPROV can return an empty `taglist` to a count request, which returns `ErrMalformedResponse`.
+- Verify the target OWPROV build with a known nonempty inventory and a scoped delegated user before release. Check the first and subsequent bootstrap pages, a positive watermark, and a delegated user with no visible inventory. In an isolated database, verify that failed count, list, and record lookups return HTTP `500` or `503` (`CodeInternal`), and that a genuinely missing record returns HTTP `404` (`CodeNotFound`). The server-side fixes cover [masked inventory count/list failures](https://github.com/routerarchitects/ra-wlan-cloud-owprov/issues/159), [false 404s from failed lookups](https://github.com/routerarchitects/ra-wlan-cloud-owprov/issues/162), and [the delegated empty-count response shape](https://github.com/routerarchitects/ra-wlan-cloud-owprov/issues/163).
+
+#### Pinning Limitations
+- `Pin()` captures one discovered OWPROV `ServiceInstance` (endpoint and API key) for a bounded series of requests.
+- Pinning provides **endpoint and API-key consistency** only. It does **not** provide database snapshot isolation across pages, automatic failover if the pinned instance becomes unhealthy, or automatic API-key refresh/rotation (call `Pin()` on the original unpinned client to start a new scan; calling `Pin()` on an already pinned client retains the same instance).
+
+#### Live integration tests
+
+Run `go test . -mod=readonly -run '^TestProvisioningLive$' -count=1 -v` from `servicerpc/` with the following environment variables. The tests inject the discovery record and use the regular Fiber requester against the OWPROV private HTTPS listener.
+
+| Variable | Fixture value |
+| --- | --- |
+| `OWPROV_LIVE_URL`, `OWPROV_LIVE_API_KEY` | Discovered OWPROV private HTTPS endpoint and service API key |
+| `OWPROV_LIVE_CA` | PEM file for the fixture CA if the system trust store lacks it |
+| `OWPROV_LIVE_SERIALS` | All fixture serial numbers, space-separated and sorted. Seed at least two rows and give the last serial a positive modification time above the first row's time. |
+| `OWPROV_LIVE_MISSING_SERIAL` | A valid serial absent from the fixture |
+| `OWPROV_LIVE_SCOPED_SERIALS`, `OWPROV_LIVE_SCOPED_TOKEN` | The sorted, nonempty subset visible to the delegated user and that user's bearer token |
+| `OWPROV_LIVE_EMPTY_SCOPE_TOKEN` | Bearer token for a user allowed to read inventory with no visible records |
+
+To check database failure handling, use a disposable OWPROV database. Disable caches or choose uncached records, then inject query failures for the inventory, venue, and entity tables while the HTTPS listener stays up. Keep the endpoint, API key, and CA settings. Set `OWPROV_LIVE_DB_FAILURE=1` and set `OWPROV_LIVE_FAILURE_SERIAL`, `OWPROV_LIVE_FAILURE_VENUE`, and `OWPROV_LIVE_FAILURE_ENTITY` to known fixture record identifiers. Run `go test . -mod=readonly -run '^TestProvisioningLiveDatabaseFailure$' -count=1 -v`. Restore the tables and rerun the healthy suite to verify recovery.
 
 ### Analytics (`servicerpc/analytics`)
 - `GetTimepoints(ctx, req)`
@@ -83,7 +167,9 @@ _ = timepoints
 ### Common transport (`servicerpc/common`)
 - `NewServiceRPCBase(...)`
 - `NewServiceRPCBaseWithDeps(...)`
+- `(*ServiceRPCBase).Pin(...)`
 - `(*ServiceRPCBase).Send(...)`
+- `(*ServiceRPCBase).SendPrivate(...)`
 - `(*ServiceRPCBase).Logger()`
 
 ## Extension Points
