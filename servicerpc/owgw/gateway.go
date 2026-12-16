@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
+package owgw
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/routerarchitects/ow-common-mods/servicerpc/common"
+	"github.com/routerarchitects/ra-common-mods/apperror"
+)
+
+const serviceName = "owgw"
+
+// GatewayClient submits firmware upgrade commands to OWGW.
+type GatewayClient struct {
+	deps *common.ServiceRPCBase
+}
+
+// NewGatewayClient constructs a client with shared service RPC dependencies.
+func NewGatewayClient(deps *common.ServiceRPCBase) (*GatewayClient, error) {
+	if deps == nil {
+		return nil, apperror.New(apperror.CodeInternal, "dependencies cannot be nil")
+	}
+	return &GatewayClient{deps: deps}, nil
+}
+
+// SendFirmwareUpgradeCommand submits at most one upgrade request through OWGW.
+// An RPC timeout or cancellation leaves delivery unconfirmed. CommandTimedOut
+// is a gateway-confirmed send whose device acknowledgement window elapsed.
+func (c *GatewayClient) SendFirmwareUpgradeCommand(ctx context.Context, req UpgradeCommandRequest, opts ...common.CallOption) (*CommandResponse, error) {
+	if c == nil || c.deps == nil {
+		return nil, apperror.New(apperror.CodeInternal, "gateway client is not initialized")
+	}
+	if req.OnlineOnly && req.When != 0 {
+		return nil, apperror.New(apperror.CodeInvalidInput, "online-only upgrade requires when to be zero")
+	}
+	if strings.TrimSpace(req.SerialNumber) == "" || req.SerialNumber == "." || req.SerialNumber == ".." || strings.ContainsAny(req.SerialNumber, "/\\") {
+		return nil, apperror.New(apperror.CodeInvalidInput, "serial number must be a single path segment")
+	}
+	if strings.TrimSpace(req.URI) == "" {
+		return nil, apperror.New(apperror.CodeInvalidInput, "firmware URI is required")
+	}
+
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	path := "/api/v1/device/" + url.PathEscape(req.SerialNumber) + "/upgrade"
+	resp, err := c.deps.SendPrivate(ctx, http.MethodPost, path, bytes.NewReader(body), serviceName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Close()
+
+	return upgradeResult(resp.StatusCode(), resp.Body(), req.OnlineOnly)
+}
+
+func upgradeResult(statusCode int, body []byte, onlineOnly bool) (*CommandResponse, error) {
+	if statusCode != http.StatusOK && statusCode != http.StatusBadRequest {
+		return nil, gatewayHTTPError(statusCode, body)
+	}
+
+	var wire struct {
+		CommandResponse
+		ErrorCode *uint64 `json:"errorCode"`
+	}
+	err := json.Unmarshal(body, &wire)
+	result := wire.CommandResponse
+	if wire.ErrorCode != nil {
+		result.ErrorCode = *wire.ErrorCode
+	}
+	// Legacy gateways can report a failed device reply with HTTP 200 and code zero.
+	if err == nil && result.Status == CommandFailed {
+		return nil, &DeviceCommandError{Result: result}
+	}
+	if statusCode == http.StatusBadRequest {
+		return nil, gatewayHTTPError(statusCode, body)
+	}
+	if err != nil {
+		return nil, &UnexpectedCommandResultError{Result: result, reason: "invalid command response JSON"}
+	}
+
+	switch result.Status {
+	case CommandCompleted, CommandTimedOut:
+		if strings.TrimSpace(result.UUID) != "" && result.Executed > 0 && wire.ErrorCode != nil && result.ErrorCode == 0 {
+			return &result, nil
+		}
+		return nil, &UnexpectedCommandResultError{Result: result, reason: "missing confirmation of a successful send"}
+	case CommandPending:
+		if onlineOnly {
+			return nil, &UnexpectedCommandResultError{Result: result, reason: "gateway reported a pending online-only upgrade"}
+		}
+		if strings.TrimSpace(result.UUID) != "" {
+			return &result, nil
+		}
+		return nil, &UnexpectedCommandResultError{Result: result, reason: "pending upgrade is missing a command UUID"}
+	default:
+		return nil, &UnexpectedCommandResultError{Result: result, reason: "unrecognized command status"}
+	}
+}
