@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -38,6 +40,9 @@ func (c *GatewayClient) SendFirmwareUpgradeCommand(ctx context.Context, req Upgr
 	if c == nil || c.deps == nil {
 		return nil, apperror.New(apperror.CodeInternal, "gateway client is not initialized")
 	}
+	if ctx == nil {
+		return nil, apperror.New(apperror.CodeInvalidInput, "context is required")
+	}
 	if req.OnlineOnly && req.When != 0 {
 		return nil, apperror.New(apperror.CodeInvalidInput, "online-only upgrade requires when to be zero")
 	}
@@ -53,7 +58,17 @@ func (c *GatewayClient) SendFirmwareUpgradeCommand(ctx context.Context, req Upgr
 		return nil, err
 	}
 	path := "/api/v1/device/" + url.PathEscape(req.SerialNumber) + "/upgrade"
-	resp, err := c.deps.SendPrivate(ctx, http.MethodPost, path, bytes.NewReader(body), serviceName, opts...)
+	deps := c.deps
+	if req.GatewayEndpoint != "" {
+		deps, err = c.deps.PinEndpoint(ctx, serviceName, req.GatewayEndpoint)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrGatewayRouting, err)
+		}
+	}
+	resp, err := deps.SendPrivate(ctx, http.MethodPost, path, bytes.NewReader(body), serviceName, opts...)
 	if err != nil {
 		return nil, err
 	}

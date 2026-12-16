@@ -13,6 +13,8 @@ import (
 )
 
 var (
+	// ErrGatewayRouting indicates the supplied gateway endpoint could not be pinned.
+	ErrGatewayRouting = errors.New("could not route OWGW upgrade to the requested gateway")
 	// ErrDeviceNotConnected indicates that OWGW could not confirm a WebSocket send.
 	ErrDeviceNotConnected = errors.New("device not connected")
 	// ErrDeviceIsAlreadyBusy indicates a conflicting command on the device.

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,49 +72,193 @@ func upgradeRequest() owgw.UpgradeCommandRequest {
 	}
 }
 
-func TestGatewaySendsImmediateUpgradeThroughDefaultDiscovery(t *testing.T) {
+type gatewayDiscoveryFixture struct {
+	resolverFunc
+	list func(string) ([]common.ServiceInstance, error)
+}
+
+func (d gatewayDiscoveryFixture) ListInstances(serviceName string) ([]common.ServiceInstance, error) {
+	return d.list(serviceName)
+}
+
+func TestGatewayRoutesUpgradeToTheDiscoveredEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wantServer int
+		bearer     string
+	}{
+		{name: "default uses first gateway"},
+		{name: "explicit endpoint uses its own service key", wantServer: 1},
+		{name: "explicit endpoint with delegated identity", wantServer: 1, bearer: "operator-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests [2]atomic.Int32
+			keys := [2]string{"first-key", "second-key"}
+			var servers [2]*httptest.Server
+			for i := range servers {
+				servers[i] = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests[i].Add(1)
+					if r.Method != http.MethodPost || r.RequestURI != "/api/v1/device/24f5a207a130/upgrade" {
+						t.Errorf("request = %s %s", r.Method, r.RequestURI)
+					}
+					wantHeaders := map[string][]string{
+						"X-API-KEY":       {keys[i]},
+						"X-INTERNAL-NAME": {"mango-fms"},
+						"Content-Type":    {"application/json"},
+						"Authorization":   nil,
+					}
+					if tc.bearer != "" {
+						wantHeaders["Authorization"] = []string{"Bearer " + tc.bearer}
+						wantHeaders["X-API-KEY"] = nil
+						wantHeaders["X-INTERNAL-NAME"] = nil
+					}
+					for key, want := range wantHeaders {
+						if got := r.Header.Values(key); !reflect.DeepEqual(got, want) {
+							t.Errorf("%s header = %q, want %q", key, got, want)
+						}
+					}
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					wantBody := map[string]any{
+						"serialNumber": "24f5a207a130",
+						"uri":          "https://artifacts.example/firmware.bin?build=42",
+						"onlineOnly":   true,
+					}
+					if !reflect.DeepEqual(body, wantBody) {
+						t.Errorf("body = %#v, want %#v", body, wantBody)
+					}
+					fmt.Fprint(w, completedUpgrade)
+				}))
+				t.Cleanup(servers[i].Close)
+			}
+
+			instances := []common.ServiceInstance{
+				{Key: keys[0], PrivateEndPoint: servers[0].URL + "///"},
+				{Key: keys[1], PrivateEndPoint: servers[1].URL + "//"},
+			}
+			resolver := gatewayDiscoveryFixture{
+				resolverFunc: func(serviceName string) (*common.ServiceInstance, error) {
+					if serviceName != "owgw" {
+						t.Errorf("discovery service = %q, want owgw", serviceName)
+					}
+					return &instances[0], nil
+				},
+				list: func(serviceName string) ([]common.ServiceInstance, error) {
+					if serviceName != "owgw" {
+						t.Errorf("discovery service = %q, want owgw", serviceName)
+					}
+					return instances, nil
+				},
+			}
+			client := gatewayClient(t, resolver, servers[0])
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := upgradeRequest()
+			if tc.wantServer == 1 {
+				req.GatewayEndpoint = servers[1].URL + "/"
+			}
+			var opts []servicerpc.CallOption
+			if tc.bearer != "" {
+				opts = append(opts, servicerpc.WithBearerToken(tc.bearer))
+			}
+			result, err := client.SendFirmwareUpgradeCommand(ctx, req, opts...)
+			want := owgw.CommandResponse{UUID: upgradeUUID, SerialNumber: "24f5a207a130", Command: "upgrade", Status: owgw.CommandCompleted, Executed: 1796209331}
+			if err != nil || result == nil || *result != want {
+				t.Fatalf("result = %+v, error = %v, want %+v", result, err, want)
+			}
+			if requests[tc.wantServer].Load() != 1 || requests[1-tc.wantServer].Load() != 0 {
+				t.Fatalf("upgrade requests at first gateway = %d, second gateway = %d, want one at gateway %d", requests[0].Load(), requests[1].Load(), tc.wantServer+1)
+			}
+		})
+	}
+}
+
+func TestGatewayRejectsUnroutableUpgradesBeforeDispatch(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.Method != http.MethodPost || r.RequestURI != "/api/v1/device/24f5a207a130/upgrade" {
-			t.Errorf("request = %s %s", r.Method, r.RequestURI)
-		}
-		for key, want := range map[string][]string{
-			"X-API-KEY":       {"gateway-key"},
-			"X-INTERNAL-NAME": {"mango-fms"},
-			"Content-Type":    {"application/json"},
-			"Authorization":   nil,
-		} {
-			if !reflect.DeepEqual(r.Header.Values(key), want) {
-				t.Errorf("%s header = %q, want %q", key, r.Header.Values(key), want)
-			}
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		wantBody := map[string]any{
-			"serialNumber": "24f5a207a130",
-			"uri":          "https://artifacts.example/firmware.bin?build=42",
-			"onlineOnly":   true,
-		}
-		if !reflect.DeepEqual(body, wantBody) {
-			t.Errorf("body = %#v, want %#v", body, wantBody)
-		}
 		fmt.Fprint(w, completedUpgrade)
 	}))
 	defer server.Close()
-	client := gatewayClient(t, discoveredOWGW(t, server.URL+"///"), server)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	result, err := client.SendFirmwareUpgradeCommand(ctx, upgradeRequest())
-	want := owgw.CommandResponse{UUID: upgradeUUID, SerialNumber: "24f5a207a130", Command: "upgrade", Status: owgw.CommandCompleted, Executed: 1796209331}
-	if err != nil || result == nil || *result != want {
-		t.Fatalf("result = %+v, error = %v, want %+v", result, err, want)
+	instance := common.ServiceInstance{Key: "first-key", PrivateEndPoint: server.URL}
+	discoveryError := errors.New("discovery snapshot unavailable")
+	for _, tc := range []struct {
+		name      string
+		endpoint  string
+		instances []common.ServiceInstance
+		listErr   error
+		wantCode  apperror.Code
+	}{
+		{name: "malformed URL", endpoint: "https://", wantCode: apperror.CodeInvalidInput},
+		{name: "non-HTTPS URL", endpoint: strings.Replace(server.URL, "https://", "http://", 1), wantCode: apperror.CodeInvalidInput},
+		{name: "endpoint absent from discovery", endpoint: server.URL + "/old", instances: []common.ServiceInstance{instance}, wantCode: apperror.CodeNotFound},
+		{name: "ambiguous endpoint", endpoint: server.URL, instances: []common.ServiceInstance{instance, {Key: "second-key", PrivateEndPoint: server.URL + "/"}}, wantCode: apperror.CodeConflict},
+		{name: "discovery unavailable", endpoint: server.URL, listErr: discoveryError, wantCode: apperror.CodeInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := gatewayDiscoveryFixture{
+				resolverFunc: discoveredOWGW(t, server.URL),
+				list: func(serviceName string) ([]common.ServiceInstance, error) {
+					return tc.instances, tc.listErr
+				},
+			}
+			client := gatewayClient(t, resolver, server)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := upgradeRequest()
+			req.GatewayEndpoint = tc.endpoint
+			result, err := client.SendFirmwareUpgradeCommand(ctx, req)
+			if result != nil || !errors.Is(err, owgw.ErrGatewayRouting) || apperror.CodeOf(err) != tc.wantCode {
+				t.Fatalf("expected a routing error with code %v, got %+v, %v", tc.wantCode, result, err)
+			}
+			if tc.listErr != nil && !errors.Is(err, tc.listErr) {
+				t.Errorf("routing error %v did not preserve discovery error %v", err, tc.listErr)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Fatalf("upgrade requests = %d, want 0", got)
+			}
+		})
 	}
-	if got := requests.Load(); got != 1 {
-		t.Fatalf("upgrade requests = %d, want 1", got)
+}
+
+func TestGatewayPreservesContextErrorsWhileRouting(t *testing.T) {
+	for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(want.Error(), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				fmt.Fprint(w, completedUpgrade)
+			}))
+			defer server.Close()
+
+			cause := errors.New("upgrade job stopped while selecting a gateway")
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			if want == context.DeadlineExceeded {
+				var finish context.CancelFunc
+				ctx, finish = context.WithDeadlineCause(ctx, time.Now().Add(-time.Second), cause)
+				defer finish()
+			}
+			resolver := gatewayDiscoveryFixture{
+				resolverFunc: discoveredOWGW(t, server.URL),
+				list: func(serviceName string) ([]common.ServiceInstance, error) {
+					cancel(cause)
+					return []common.ServiceInstance{{Key: "gateway-key", PrivateEndPoint: server.URL}}, nil
+				},
+			}
+			client := gatewayClient(t, resolver, server)
+			req := upgradeRequest()
+			req.GatewayEndpoint = server.URL
+			result, err := client.SendFirmwareUpgradeCommand(ctx, req)
+			if result != nil || apperror.CodeOf(err) != apperror.CodeTimeout || !errors.Is(err, want) || !errors.Is(err, cause) || errors.Is(err, owgw.ErrGatewayRouting) {
+				t.Fatalf("expected %v with caller cause, got %+v, %v", want, result, err)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Fatalf("upgrade requests = %d, want 0", got)
+			}
+		})
 	}
 }
 

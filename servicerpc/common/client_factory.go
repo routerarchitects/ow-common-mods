@@ -257,7 +257,11 @@ func (s *ServiceRPCBase) PinEndpoint(ctx context.Context, serviceName, privateEn
 	}
 	instances, err := lister.ListInstances(serviceName)
 	if err != nil || ctx.Err() != nil {
-		return nil, PrivateDiscoveryError(ctx, err)
+		discoveryErr := PrivateDiscoveryError(ctx, err)
+		if apperror.CodeOf(discoveryErr) == apperror.CodeInternal && !errors.Is(discoveryErr, err) {
+			return nil, apperror.Wrap(apperror.CodeInternal, "service discovery failed", err)
+		}
+		return nil, discoveryErr
 	}
 	endpoint := strings.TrimRight(privateEndpoint, "/")
 	var match *ServiceInstance

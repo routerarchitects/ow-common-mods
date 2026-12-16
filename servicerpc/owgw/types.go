@@ -14,6 +14,8 @@ type UpgradeCommandRequest struct {
 	KeepRedirector *bool `json:"keepRedirector,omitempty"`
 	// OnlineOnly requires immediate dispatch to a connected device.
 	OnlineOnly bool `json:"onlineOnly,omitempty"`
+	// GatewayEndpoint optionally selects a discovered OWGW private HTTPS URL.
+	GatewayEndpoint string `json:"-"`
 }
 
 // CommandStatus is the status reported by the gateway.
