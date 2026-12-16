@@ -229,6 +229,8 @@ To check database failure handling, use a disposable OWPROV database. Disable ca
 - `(*ServiceRPCBase).SendPrivate(...)`
 - `(*ServiceRPCBase).Logger()`
 
+In `servicediscovery` v0.2.0, `Store.GetAllServiceInstances` advances the round-robin cursor when listing multiple instances of a service. With round-robin ordering enabled, an explicit lookup through `PinEndpoint` can affect which instance the next default lookup selects.
+
 ## Extension Points
 
 Use custom DI when needed:

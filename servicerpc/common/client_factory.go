@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -248,8 +249,14 @@ func (s *ServiceRPCBase) PinEndpoint(ctx context.Context, serviceName, privateEn
 	if err := ctx.Err(); err != nil {
 		return nil, privateRequestError(ctx, err)
 	}
-	if strings.ContainsFunc(privateEndpoint, unicode.IsSpace) || !validPrivateHTTPSURL(privateEndpoint) {
+	targetURL := parsePrivateHTTPSURL(privateEndpoint)
+	if targetURL == nil || strings.ContainsFunc(privateEndpoint, unicode.IsSpace) {
 		return nil, apperror.New(apperror.CodeInvalidInput, "private endpoint must be an HTTPS URL without whitespace, credentials, query, or fragment")
+	}
+	if port := targetURL.Port(); port != "" || strings.HasSuffix(targetURL.Host, ":") {
+		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+			return nil, apperror.New(apperror.CodeInvalidInput, "private endpoint port must be between 1 and 65535")
+		}
 	}
 	lister, ok := s.resolver.(ServiceInstanceLister)
 	if !ok {
@@ -257,11 +264,7 @@ func (s *ServiceRPCBase) PinEndpoint(ctx context.Context, serviceName, privateEn
 	}
 	instances, err := lister.ListInstances(serviceName)
 	if err != nil || ctx.Err() != nil {
-		discoveryErr := PrivateDiscoveryError(ctx, err)
-		if apperror.CodeOf(discoveryErr) == apperror.CodeInternal && !errors.Is(discoveryErr, err) {
-			return nil, apperror.Wrap(apperror.CodeInternal, "service discovery failed", err)
-		}
-		return nil, discoveryErr
+		return nil, privateDiscoveryError(ctx, err, true)
 	}
 	endpoint := strings.TrimRight(privateEndpoint, "/")
 	var match *ServiceInstance
@@ -394,7 +397,7 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 }
 
 func privateRequestURL(baseURL, endpoint string) (string, error) {
-	if !validPrivateHTTPSURL(baseURL) {
+	if parsePrivateHTTPSURL(baseURL) == nil {
 		return "", apperror.New(apperror.CodeInternal, "discovered private endpoint must be an HTTPS URL without credentials, query, or fragment")
 	}
 	if !strings.HasPrefix(endpoint, "/") || strings.HasPrefix(endpoint, "//") {
@@ -403,10 +406,13 @@ func privateRequestURL(baseURL, endpoint string) (string, error) {
 	return strings.TrimRight(baseURL, "/") + endpoint, nil
 }
 
-func validPrivateHTTPSURL(baseURL string) bool {
+func parsePrivateHTTPSURL(baseURL string) *url.URL {
 	parsed, err := url.Parse(baseURL)
-	return err == nil && parsed.Scheme == "https" && parsed.Hostname() != "" && parsed.User == nil &&
-		parsed.RawQuery == "" && !parsed.ForceQuery && !strings.Contains(baseURL, "#")
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(baseURL, "#") {
+		return nil
+	}
+	return parsed
 }
 
 func contextCauseError(ctx context.Context, err error) error {
@@ -425,6 +431,10 @@ func contextCauseError(ctx context.Context, err error) error {
 // service clients: timeout/cancellation and internal codes are preserved,
 // while CodeNotFound, CodeInvalidInput, or unknown resolver failures map to CodeInternal.
 func PrivateDiscoveryError(ctx context.Context, err error) error {
+	return privateDiscoveryError(ctx, err, false)
+}
+
+func privateDiscoveryError(ctx context.Context, err error, preserveCause bool) error {
 	if ctx != nil && ctx.Err() != nil {
 		return privateRequestError(ctx, ctx.Err())
 	}
@@ -442,6 +452,9 @@ func PrivateDiscoveryError(ctx context.Context, err error) error {
 		return err
 	}
 	// Reserve CodeNotFound for upstream HTTP 404 responses and CodeInvalidInput for caller validation.
+	if preserveCause {
+		return apperror.Wrap(apperror.CodeInternal, "service discovery failed", err)
+	}
 	return apperror.New(apperror.CodeInternal, fmt.Sprintf("service discovery failed: %s", err.Error()))
 }
 

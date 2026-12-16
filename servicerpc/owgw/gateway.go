@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/routerarchitects/ow-common-mods/servicerpc/common"
 	"github.com/routerarchitects/ra-common-mods/apperror"
 )
@@ -72,6 +73,9 @@ func (c *GatewayClient) SendFirmwareUpgradeCommand(ctx context.Context, req Upgr
 	if err != nil {
 		return nil, err
 	}
+	if resp == nil {
+		return nil, apperror.New(apperror.CodeInternal, "OWGW upgrade returned no response")
+	}
 	defer resp.Close()
 
 	return upgradeResult(resp.StatusCode(), resp.Body(), req.OnlineOnly)
@@ -104,7 +108,7 @@ func upgradeResult(statusCode int, body []byte, onlineOnly bool) (*CommandRespon
 
 	switch result.Status {
 	case CommandCompleted, CommandTimedOut:
-		if strings.TrimSpace(result.UUID) != "" && result.Executed > 0 && wire.ErrorCode != nil && result.ErrorCode == 0 {
+		if validCommandUUID(result.UUID) && result.Executed > 0 && wire.ErrorCode != nil && result.ErrorCode == 0 {
 			return &result, nil
 		}
 		return nil, &UnexpectedCommandResultError{Result: result, reason: "missing confirmation of a successful send"}
@@ -119,4 +123,13 @@ func upgradeResult(statusCode int, body []byte, onlineOnly bool) (*CommandRespon
 	default:
 		return nil, &UnexpectedCommandResultError{Result: result, reason: "unrecognized command status"}
 	}
+}
+
+func validCommandUUID(value string) bool {
+	// Parse also accepts other representations. OWGW returns the hyphenated form.
+	if len(value) != len("00000000-0000-0000-0000-000000000000") {
+		return false
+	}
+	id, err := uuid.Parse(value)
+	return err == nil && id != uuid.Nil
 }

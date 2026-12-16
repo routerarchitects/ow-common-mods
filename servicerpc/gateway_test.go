@@ -183,6 +183,9 @@ func TestGatewayRejectsUnroutableUpgradesBeforeDispatch(t *testing.T) {
 	}))
 	defer server.Close()
 	instance := common.ServiceInstance{Key: "first-key", PrivateEndPoint: server.URL}
+	outOfRangePort := common.ServiceInstance{Key: "gateway-key", PrivateEndPoint: "https://gateway.example:65536"}
+	missingPort := common.ServiceInstance{Key: "gateway-key", PrivateEndPoint: "https://gateway.example:"}
+	zeroPort := common.ServiceInstance{Key: "gateway-key", PrivateEndPoint: "https://gateway.example:0"}
 	discoveryError := errors.New("discovery snapshot unavailable")
 	for _, tc := range []struct {
 		name      string
@@ -193,6 +196,9 @@ func TestGatewayRejectsUnroutableUpgradesBeforeDispatch(t *testing.T) {
 	}{
 		{name: "malformed URL", endpoint: "https://", wantCode: apperror.CodeInvalidInput},
 		{name: "non-HTTPS URL", endpoint: strings.Replace(server.URL, "https://", "http://", 1), wantCode: apperror.CodeInvalidInput},
+		{name: "out-of-range port", endpoint: outOfRangePort.PrivateEndPoint, instances: []common.ServiceInstance{outOfRangePort}, wantCode: apperror.CodeInvalidInput},
+		{name: "empty port", endpoint: missingPort.PrivateEndPoint, instances: []common.ServiceInstance{missingPort}, wantCode: apperror.CodeInvalidInput},
+		{name: "zero port", endpoint: zeroPort.PrivateEndPoint, instances: []common.ServiceInstance{zeroPort}, wantCode: apperror.CodeInvalidInput},
 		{name: "endpoint absent from discovery", endpoint: server.URL + "/old", instances: []common.ServiceInstance{instance}, wantCode: apperror.CodeNotFound},
 		{name: "ambiguous endpoint", endpoint: server.URL, instances: []common.ServiceInstance{instance, {Key: "second-key", PrivateEndPoint: server.URL + "/"}}, wantCode: apperror.CodeConflict},
 		{name: "discovery unavailable", endpoint: server.URL, listErr: discoveryError, wantCode: apperror.CodeInternal},
@@ -201,6 +207,9 @@ func TestGatewayRejectsUnroutableUpgradesBeforeDispatch(t *testing.T) {
 			resolver := gatewayDiscoveryFixture{
 				resolverFunc: discoveredOWGW(t, server.URL),
 				list: func(serviceName string) ([]common.ServiceInstance, error) {
+					if tc.wantCode == apperror.CodeInvalidInput {
+						t.Fatal("invalid endpoint reached service discovery")
+					}
 					return tc.instances, tc.listErr
 				},
 			}
@@ -326,6 +335,9 @@ func TestGatewayRequiresDispatchEvidenceForAcknowledgementTimeout(t *testing.T) 
 		body string
 	}{
 		{name: "missing UUID", body: `{"status":"timedout","executed":1796209331,"errorCode":0}`},
+		{name: "malformed UUID", body: `{"UUID":"not-a-uuid","status":"timedout","executed":1796209331,"errorCode":0}`},
+		{name: "UUID without hyphens", body: `{"UUID":"b0107cb284004cc8859a78f57a4c21ea","status":"timedout","executed":1796209331,"errorCode":0}`},
+		{name: "zero UUID", body: `{"UUID":"00000000-0000-0000-0000-000000000000","status":"timedout","executed":1796209331,"errorCode":0}`},
 		{name: "missing timestamp", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"timedout","errorCode":0}`},
 		{name: "zero timestamp", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"timedout","executed":0,"errorCode":0}`},
 		{name: "missing error code", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"timedout","executed":1796209331}`},
@@ -357,6 +369,7 @@ func TestGatewayRejectsUnexpectedOnlineOnlyResults(t *testing.T) {
 		{name: "pending with UUID", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"pending","executed":0,"errorCode":0}`, uuid: upgradeUUID},
 		{name: "pending without UUID", body: `{"status":"pending"}`},
 		{name: "incomplete completion", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"completed","errorCode":0}`, uuid: upgradeUUID},
+		{name: "completion with malformed UUID", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21eg","status":"completed","executed":1796209331,"errorCode":0}`, uuid: "b0107cb2-8400-4cc8-859a-78f57a4c21eg"},
 		{name: "unknown status", body: `{"status":"scheduled"}`},
 		{name: "missing command", body: `{"count":1}`},
 		{name: "malformed JSON", body: `<html>unexpected gateway response</html>`},
@@ -533,6 +546,27 @@ func TestGatewayDoesNotRetryAfterConnectionDrops(t *testing.T) {
 	}
 	if got := received.Load(); got != 1 {
 		t.Fatalf("upgrade requests = %d, want 1", got)
+	}
+}
+
+func TestGatewayReturnsAnRPCErrorWhenRequesterProvidesNoResponse(t *testing.T) {
+	resolver := discoveredOWGW(t, "https://gateway.example")
+	requester := requesterFunc(func(context.Context, string, string, map[string]string, []byte) (common.Response, error) {
+		return nil, nil
+	})
+	base, err := common.NewServiceRPCBaseWithDeps(resolver, requester, "mango-fms", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := owgw.NewGatewayClient(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := client.SendFirmwareUpgradeCommand(context.Background(), upgradeRequest())
+	var upstream *owgw.HTTPError
+	if result != nil || apperror.CodeOf(err) != apperror.CodeInternal || errors.As(err, &upstream) {
+		t.Fatalf("expected an RPC failure with unconfirmed delivery, got %+v, %v", result, err)
 	}
 }
 
