@@ -33,6 +33,15 @@ func (m *mockResolver) Resolve(serviceName string) (*ServiceInstance, error) {
 	return m.instance, nil
 }
 
+type instanceListResolver struct {
+	*mockResolver
+	instances map[string][]ServiceInstance
+}
+
+func (r instanceListResolver) ListInstances(serviceName string) ([]ServiceInstance, error) {
+	return r.instances[serviceName], nil
+}
+
 type mockResponse struct {
 	status int
 	body   []byte
@@ -327,6 +336,72 @@ func TestSendPrivate_ChecksContextBeforeDiscovery(t *testing.T) {
 			t.Fatalf("SendPrivate() expected CodeInternal, got %v", err)
 		}
 	})
+}
+
+func TestPinEndpointKeepsDiscoveredAddressAndKeyTogether(t *testing.T) {
+	defaultInstance := ServiceInstance{Key: "default-key", PrivateEndPoint: "https://default.example"}
+	resolver := instanceListResolver{
+		mockResolver: &mockResolver{instance: &defaultInstance},
+		instances: map[string][]ServiceInstance{
+			"owgw":  {defaultInstance, {Key: "target-key", PrivateEndPoint: "https://target.example/base/"}},
+			"owsec": {{Key: "other-service-key", PrivateEndPoint: "https://target.example/base"}},
+		},
+	}
+	requester := &mockRequester{resp: &mockResponse{status: http.StatusOK}}
+	base, err := NewServiceRPCBaseWithDeps(resolver, requester, "caller", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	pinned, err := base.PinEndpoint(ctx, "owgw", "https://target.example/base///")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := pinned.SendPrivate(ctx, http.MethodPost, "/upgrade", nil, "owgw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Close()
+	if requester.lastURL != "https://target.example/base/upgrade" || requester.lastHeaders["X-API-KEY"] != "target-key" {
+		t.Fatalf("request did not use the selected gateway URL and key: %s, %q", requester.lastURL, requester.lastHeaders["X-API-KEY"])
+	}
+}
+
+func TestPinEndpointRejectsAmbiguousTarget(t *testing.T) {
+	defaultInstance := ServiceInstance{Key: "first-key", PrivateEndPoint: "https://gateway.example"}
+	resolver := instanceListResolver{
+		mockResolver: &mockResolver{instance: &defaultInstance},
+		instances: map[string][]ServiceInstance{
+			"owgw": {defaultInstance, {Key: "second-key", PrivateEndPoint: "https://gateway.example/"}},
+		},
+	}
+	base, err := NewServiceRPCBaseWithDeps(resolver, &mockRequester{}, "caller", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := base.PinEndpoint(context.Background(), "owgw", "https://gateway.example")
+	if pinned != nil || apperror.CodeOf(err) != apperror.CodeConflict {
+		t.Fatalf("expected ambiguous endpoint error, pinned = %t, error = %v", pinned != nil, err)
+	}
+}
+
+func TestPinEndpointRejectsMalformedTargetEvenWhenDiscovered(t *testing.T) {
+	const endpoint = "https://gateway.example/private path"
+	resolver := instanceListResolver{
+		mockResolver: &mockResolver{},
+		instances: map[string][]ServiceInstance{
+			"owgw": {{Key: "test-key", PrivateEndPoint: endpoint}},
+		},
+	}
+	base, err := NewServiceRPCBaseWithDeps(resolver, &mockRequester{}, "caller", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := base.PinEndpoint(context.Background(), "owgw", endpoint)
+	if pinned != nil || apperror.CodeOf(err) != apperror.CodeInvalidInput {
+		t.Fatalf("expected malformed endpoint error, pinned = %t, error = %v", pinned != nil, err)
+	}
 }
 
 func TestPrivateDiscoveryErrorWithoutContext(t *testing.T) {
