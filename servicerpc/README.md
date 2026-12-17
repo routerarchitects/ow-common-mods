@@ -94,7 +94,7 @@ func submitOnlineUpgrade(ctx context.Context, rpc *servicerpc.ServiceRpc, serial
         return nil, err
     }
 
-    ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+    ctx, cancel := context.WithTimeout(ctx, 165*time.Second)
     defer cancel()
 
     return client.SendFirmwareUpgradeCommand(ctx, owgw.UpgradeCommandRequest{
@@ -113,7 +113,7 @@ func submitOnlineUpgrade(ctx context.Context, rpc *servicerpc.ServiceRpc, serial
 | Outcome | How to handle it |
 | --- | --- |
 | `CommandCompleted` (`completed`) | The device acknowledged the command. Track the `UUID` and `Executed` send timestamp in Unix seconds, then verify the installed firmware after reconnect. |
-| `CommandTimedOut` (`timedout`) with nil error | OWGW confirmed the send and its device acknowledgement window expired. Track the command by `UUID` and verify the firmware after reconnect before deciding whether to submit again. |
+| `CommandTimedOut` (`timedout`) with nil error | OWGW confirmed the send (`Executed > 0`), and its device acknowledgement window expired while the device may still be downloading/validating. Retain lock/tracking and verify the installed firmware after reconnect before deciding whether to submit again. |
 | `CommandPending` (`pending`) with nil error | OWGW accepted a legacy request for later dispatch. Track it by `UUID`. |
 | `*owgw.UnexpectedCommandResultError` | Use `errors.As` to inspect `Result`. A `pending` response to an online-only request means the command may already be queued. A `timedout` response without a UUID, positive send timestamp, or explicit zero error code leaves delivery unconfirmed. |
 | `owgw.ErrDeviceNotConnected` | Check with `errors.Is`. OWGW could not confirm a send to the device, including a disconnect during the send. |
@@ -123,7 +123,7 @@ func submitOnlineUpgrade(ctx context.Context, rpc *servicerpc.ServiceRpc, serial
 | `owgw.ErrGatewayRouting` | Check with `errors.Is`. An invalid, stale, or ambiguous explicit endpoint fails before the POST. The underlying error remains available for diagnosis. |
 | Caller cancellation, deadline, or transport failure | Delivery is unconfirmed once the request is in flight. Use `errors.Is` for `context.Canceled` and `context.DeadlineExceeded`. |
 
-Each call makes at most one HTTP attempt, with no retry, redirect following, or gateway failover. Set the caller deadline to cover gateway preparation such as firmware signing, OWGW's 30-second device acknowledgement window, and the HTTP round trip. An in-flight request can continue at the gateway after the caller's deadline expires. The caller owns retry decisions.
+Each call makes at most one HTTP attempt, with no retry, redirect following, or gateway failover. Set the caller deadline to cover gateway preparation such as firmware signing, OWGW's configurable `onlineOnly` device acknowledgement window (default 150 seconds, vs. 30 seconds for legacy upgrades), and the HTTP round trip (for example, 165 seconds). An in-flight request can continue at the gateway after the caller's deadline expires. The caller owns retry decisions.
 
 Enable online-only upgrades after all gateways the caller can route to support the online-only contract. Older gateways can ignore `onlineOnly` and queue the command before the client sees a response. [Online-only firmware upgrade rollout](https://github.com/routerarchitects/ra-wlan-cloud-ucentralgw/issues/89)
 
