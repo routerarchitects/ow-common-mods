@@ -15,6 +15,7 @@ The module currently exposes:
 - `AnalyticsClient` for `owanalytics`
 - `SecurityClient` for `owsec`
 - `ProvisioningClient` for `owprov`
+- `GatewayClient` for `owgw`
 
 ## Core Design
 
@@ -69,7 +70,62 @@ _ = timepoints
 - `(*ServiceRpc).AnalyticsClient()`
 - `(*ServiceRpc).SecurityClient()`
 - `(*ServiceRpc).ProvisioningClient()`
+- `(*ServiceRpc).GatewayClient() (*owgw.GatewayClient, error)`
 - `WithBearerToken(token)`
+
+### Firmware upgrades (`servicerpc/owgw`)
+
+`GatewayClient.SendFirmwareUpgradeCommand(ctx, req, opts...)` returns `(*owgw.CommandResponse, error)` and sends `POST /api/v1/device/{serialNumber}/upgrade` to OWGW's private HTTPS endpoint. The client uses the configured `TLSRootCA` and sends the discovered instance's `X-API-KEY` with the caller's `X-INTERNAL-NAME`. Pass `servicerpc.WithBearerToken(token)` to send only the delegated user's bearer token for that call.
+
+```go
+package firmware
+
+import (
+    "context"
+    "time"
+
+    "github.com/routerarchitects/ow-common-mods/servicerpc"
+    "github.com/routerarchitects/ow-common-mods/servicerpc/owgw"
+)
+
+func submitOnlineUpgrade(ctx context.Context, rpc *servicerpc.ServiceRpc, serial, uri, gatewayEndpoint string) (*owgw.CommandResponse, error) {
+    client, err := rpc.GatewayClient()
+    if err != nil {
+        return nil, err
+    }
+
+    ctx, cancel := context.WithTimeout(ctx, 165*time.Second)
+    defer cancel()
+
+    return client.SendFirmwareUpgradeCommand(ctx, owgw.UpgradeCommandRequest{
+        SerialNumber:    serial,
+        URI:             uri,
+        GatewayEndpoint: gatewayEndpoint,
+        OnlineOnly:      true,
+    })
+}
+```
+
+- Set `GatewayEndpoint` to the device's `owgw_endpoint` when the gateway that owns its connection is known. The client requires exactly one match among currently discovered OWGW private HTTPS URLs, ignoring trailing slashes on both sides. An empty value uses standard OWGW discovery. The endpoint stays local to the client and is omitted from the command body.
+- Set `OnlineOnly: true` for immediate dispatch to a connected device. A nonzero `When` then fails validation before the POST. Leave `OnlineOnly` false to use the gateway's legacy scheduling and offline behavior. `When` is a Unix timestamp in seconds and zero requests immediate execution.
+- Leave `KeepRedirector` nil to inherit the gateway default (`true`). Set it to a pointer to `false` to disable that behavior. Pass the firmware artifact in `URI`. OWGW handles signing when required by device policy.
+
+| Outcome | How to handle it |
+| --- | --- |
+| `CommandCompleted` (`completed`) | The device acknowledged the command. Track the `UUID` and `Executed` send timestamp in Unix seconds, then verify the installed firmware after reconnect. |
+| `CommandTimedOut` (`timedout`) with nil error | OWGW confirmed the send (`Executed > 0`), and its device acknowledgement window expired while the device may still be downloading/validating. Retain lock/tracking and verify the installed firmware after reconnect before deciding whether to submit again. |
+| `CommandPending` (`pending`) with nil error | OWGW accepted a legacy request for later dispatch. Track it by `UUID`. |
+| `*owgw.UnexpectedCommandResultError` | Use `errors.As` to inspect `Result`. A `pending` response to an online-only request means the command may already be queued. A `timedout` response without a UUID, positive send timestamp, or explicit zero error code leaves delivery unconfirmed. |
+| `owgw.ErrDeviceNotConnected` | Check with `errors.Is`. OWGW could not confirm a send to the device, including a disconnect during the send. |
+| `owgw.ErrDeviceIsAlreadyBusy` | Check with `errors.Is`. The gateway's `ErrorDescription` can include the conflicting command's UUID. |
+| `*owgw.DeviceCommandError` | Use `errors.As` and inspect `Result.ErrorCode` and `Result.ErrorText` for the device rejection or invalid acknowledgement. |
+| `*owgw.HTTPError` | Use `errors.As` to inspect the HTTP status and any gateway admission details, including for offline and busy rejections. |
+| `owgw.ErrGatewayRouting` | Check with `errors.Is`. An invalid, stale, or ambiguous explicit endpoint fails before the POST. The underlying error remains available for diagnosis. |
+| Caller cancellation, deadline, or transport failure | Delivery is unconfirmed once the request is in flight. Use `errors.Is` for `context.Canceled` and `context.DeadlineExceeded`. |
+
+Each call makes at most one HTTP attempt, with no retry, redirect following, or gateway failover. Set the caller deadline to cover gateway preparation such as firmware signing, OWGW's configurable `onlineOnly` device acknowledgement window (default 150 seconds, vs. 30 seconds for legacy upgrades), and the HTTP round trip (for example, 165 seconds). An in-flight request can continue at the gateway after the caller's deadline expires. The caller owns retry decisions.
+
+Enable online-only upgrades after all gateways the caller can route to support the online-only contract. Older gateways can ignore `onlineOnly` and queue the command before the client sees a response. [Online-only firmware upgrade rollout](https://github.com/routerarchitects/ra-wlan-cloud-ucentralgw/issues/89)
 
 ### Provisioning (`servicerpc/owprov`)
 
@@ -168,9 +224,12 @@ To check database failure handling, use a disposable OWPROV database. Disable ca
 - `NewServiceRPCBase(...)`
 - `NewServiceRPCBaseWithDeps(...)`
 - `(*ServiceRPCBase).Pin(...)`
+- `(*ServiceRPCBase).PinEndpoint(ctx, serviceName, privateEndpoint)`
 - `(*ServiceRPCBase).Send(...)`
 - `(*ServiceRPCBase).SendPrivate(...)`
 - `(*ServiceRPCBase).Logger()`
+
+In `servicediscovery` v0.2.0, `Store.GetAllServiceInstances` advances the round-robin cursor when listing multiple instances of a service. With round-robin ordering enabled, an explicit lookup through `PinEndpoint` can affect which instance the next default lookup selects.
 
 ## Extension Points
 
