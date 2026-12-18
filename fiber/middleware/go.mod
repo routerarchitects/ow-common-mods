@@ -2,7 +2,10 @@ module github.com/routerarchitects/ow-common-mods/fiber/middleware
 
 go 1.25.0
 
-require github.com/gofiber/fiber/v3 v3.1.0
+require (
+	github.com/gofiber/fiber/v3 v3.1.0
+	github.com/routerarchitects/ra-common-mods/apperror v0.2.0
+)
 
 require (
 	github.com/andybalholm/brotli v1.2.0 // indirect
