@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
 package owsec
 
 import (
@@ -77,6 +81,69 @@ func TestValidateToken_Success(t *testing.T) {
 
 	if err := client.ValidateToken(context.Background(), "abc"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateTokenWithIdentityReturnsUserInfo(t *testing.T) {
+	client, err := newSecurityClient(t, &scriptedRequester{
+		calls: []reqCall{{
+			matchURL: "/validateToken?token=abc",
+			resp: &mockResponse{status: 200, body: []byte(`{
+				"userInfo":{"id":"user-42","name":"Operator","email":"operator@example.com",
+				"userRole":"admin","owner":"org-5","suspended":false,"blackListed":false},
+				"tokenInfo":{"access_token":"ignored"}
+			}`)},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := client.ValidateTokenWithIdentity(context.Background(), "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := UserInfo{
+		ID: "user-42", Name: "Operator", Email: "operator@example.com", UserRole: "admin", Owner: "org-5",
+	}
+	if result == nil || result.UserInfo != want {
+		t.Fatalf("identity = %+v, want user %+v", result, want)
+	}
+}
+
+func TestIdentityValidationRejectsIncompleteOWSECResponses(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "empty body"},
+		{name: "malformed JSON", body: `{"userInfo":`},
+		{name: "missing user", body: `{"tokenInfo":{}}`},
+		{name: "missing ID", body: `{"userInfo":{"email":"operator@example.com"}}`},
+		{name: "blank ID", body: `{"userInfo":{"id":" "}}`},
+		{name: "wrong ID type", body: `{"userInfo":{"id":42}}`},
+	}
+	for _, credential := range []struct {
+		name     string
+		validate func(*SecurityClient, context.Context, string) (*AuthIdentity, error)
+	}{
+		{name: "bearer", validate: (*SecurityClient).ValidateTokenWithIdentity},
+		{name: "api key", validate: (*SecurityClient).ValidateAPIKeyWithIdentity},
+	} {
+		for _, tt := range tests {
+			t.Run(credential.name+"/"+tt.name, func(t *testing.T) {
+				client, err := newSecurityClient(t, &scriptedRequester{
+					calls: []reqCall{{resp: &mockResponse{status: 200, body: []byte(tt.body)}}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				identity, err := credential.validate(client, context.Background(), "valid-credential")
+				if identity != nil || apperror.CodeOf(err) != apperror.CodeInternal {
+					t.Fatalf("identity = %+v, error = %v, want internal error with no identity", identity, err)
+				}
+			})
+		}
 	}
 }
 
@@ -213,7 +280,7 @@ func TestValidateToken_DeadlineExceededReturnsTimeout(t *testing.T) {
 func TestValidateAPIKey_Success(t *testing.T) {
 	client, err := newSecurityClient(t, &scriptedRequester{
 		calls: []reqCall{
-			{matchURL: "/validateAPIKey", resp: &mockResponse{status: 200}},
+			{matchURL: "/validateApiKey?apikey=abc", resp: &mockResponse{status: 200}},
 		},
 	})
 	if err != nil {
@@ -225,10 +292,34 @@ func TestValidateAPIKey_Success(t *testing.T) {
 	}
 }
 
+func TestValidateAPIKeyWithIdentityReturnsKeyOwner(t *testing.T) {
+	client, err := newSecurityClient(t, &scriptedRequester{
+		calls: []reqCall{{
+			matchURL: "/validateApiKey?apikey=key%2Bpart%26scope",
+			resp: &mockResponse{status: 200, body: []byte(`{
+				"userInfo":{"id":"key-owner-42","email":"owner@example.com","blackListed":true},
+				"tokenInfo":{},"expiresOn":1797000000
+			}`)},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := client.ValidateAPIKeyWithIdentity(context.Background(), " key+part&scope ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := UserInfo{ID: "key-owner-42", Email: "owner@example.com", BlackListed: true}
+	if result == nil || result.UserInfo != want {
+		t.Fatalf("identity = %+v, want user %+v", result, want)
+	}
+}
+
 func TestValidateAPIKey_EmptyAPIKeyReturnsUnauthorized(t *testing.T) {
 	req := &scriptedRequester{
 		calls: []reqCall{
-			{matchURL: "/validateAPIKey", resp: &mockResponse{status: 200}},
+			{matchURL: "/validateApiKey", resp: &mockResponse{status: 200}},
 		},
 	}
 	client, err := newSecurityClient(t, req)
@@ -251,7 +342,7 @@ func TestValidateAPIKey_EmptyAPIKeyReturnsUnauthorized(t *testing.T) {
 func TestValidateAPIKey_ContextCanceledReturnsTimeout(t *testing.T) {
 	req := &scriptedRequester{
 		calls: []reqCall{
-			{matchURL: "/validateAPIKey", err: context.Canceled},
+			{matchURL: "/validateApiKey", err: context.Canceled},
 		},
 	}
 	client, err := newSecurityClient(t, req)
@@ -275,7 +366,7 @@ func TestValidateAPIKey_GenericTransportFailureIsPreserved(t *testing.T) {
 	transportErr := errors.New("connection refused")
 	req := &scriptedRequester{
 		calls: []reqCall{
-			{matchURL: "/validateAPIKey", err: transportErr},
+			{matchURL: "/validateApiKey", err: transportErr},
 		},
 	}
 	client, err := newSecurityClient(t, req)
@@ -298,7 +389,7 @@ func TestValidateAPIKey_GenericTransportFailureIsPreserved(t *testing.T) {
 func TestValidateAPIKey_DeadlineExceededReturnsTimeout(t *testing.T) {
 	req := &scriptedRequester{
 		calls: []reqCall{
-			{matchURL: "/validateAPIKey", err: context.DeadlineExceeded},
+			{matchURL: "/validateApiKey", err: context.DeadlineExceeded},
 		},
 	}
 	client, err := newSecurityClient(t, req)
@@ -320,7 +411,7 @@ func TestValidateAPIKey_DeadlineExceededReturnsTimeout(t *testing.T) {
 func TestValidateAPIKey_RejectStatusReturnsUnauthorized(t *testing.T) {
 	client, err := newSecurityClient(t, &scriptedRequester{
 		calls: []reqCall{
-			{matchURL: "/validateAPIKey", resp: &mockResponse{status: 401}},
+			{matchURL: "/validateApiKey", resp: &mockResponse{status: 401}},
 		},
 	})
 	if err != nil {
@@ -339,7 +430,7 @@ func TestValidateAPIKey_RejectStatusReturnsUnauthorized(t *testing.T) {
 func TestValidateAPIKey_UnexpectedStatusReturnsInternal(t *testing.T) {
 	client, err := newSecurityClient(t, &scriptedRequester{
 		calls: []reqCall{
-			{matchURL: "/validateAPIKey", resp: &mockResponse{status: 500}},
+			{matchURL: "/validateApiKey", resp: &mockResponse{status: 500}},
 		},
 	})
 	if err != nil {

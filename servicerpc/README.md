@@ -152,11 +152,12 @@ To check database failure handling, use a disposable OWPROV database. Disable ca
 - `GetWifiClientHistoryMACs(ctx, boardID, limit, offset)`
 
 ### Security (`servicerpc/owsec`)
-- `ValidateToken(ctx, rawToken)`
-  - strictly validates regular/administrator tokens by calling:
-  - `GET /api/v1/validateToken?token=...`
-  - returns success if the endpoint returns `200`
-  - rejects subscriber tokens by default (does not call `/api/v1/validateSubToken`)
+
+- `ValidateToken(ctx, rawToken)` validates a regular or administrator token through `GET /api/v1/validateToken?token=...`.
+- `ValidateAPIKey(ctx, apiKey)` validates a public API key through `GET /api/v1/validateApiKey?apikey=...`.
+- `ValidateTokenWithIdentity(ctx, rawToken)` and `ValidateAPIKeyWithIdentity(ctx, apiKey)` return the account's `UserInfo` from the same validation response. They require a nonempty `userInfo.id` and return an internal error if the identity is missing or malformed.
+
+The error-only methods validate using the response status. See the [Fiber authentication middleware](../fiber/middleware/auth/README.md#authenticated-caller) for an example of passing the identity to a handler or service.
 
 ### Analytics input notes
 - `GetWifiClientHistoryMACs(ctx, boardID, limit, offset)` requires:
