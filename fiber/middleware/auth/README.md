@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+Copyright (c) 2025 Infernet Systems Pvt Ltd
+Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+-->
+
 # Auth Middleware (`fiber/middleware/auth`)
 
 This package provides reusable Fiber middlewares for:
@@ -98,6 +104,50 @@ if err != nil {
 
 app.Use(publicAuth)
 ```
+
+### Authenticated caller
+
+A validator can implement `PublicTokenIdentityValidator`, `PublicAPIKeyIdentityValidator`, or both. The middleware calls the identity method for the corresponding credential when available. It requires a caller ID on success and adds the caller to the request context before running the next handler. Validators that implement only `PublicAuthValidator` still authenticate requests and return no caller identity.
+
+To use OWSEC, adapt the `SecurityClient` result to `auth.Caller` and set `PublicAuthConfig.Validator` to `owsecValidator{SecurityClient: securityClient}`.
+
+```go
+type owsecValidator struct {
+    *owsec.SecurityClient
+}
+
+func (v owsecValidator) ValidateTokenWithIdentity(ctx context.Context, token string) (auth.Caller, error) {
+    result, err := v.SecurityClient.ValidateTokenWithIdentity(ctx, token)
+    if err != nil {
+        return auth.Caller{}, err
+    }
+    return toCaller(result.UserInfo), nil
+}
+
+func (v owsecValidator) ValidateAPIKeyWithIdentity(ctx context.Context, key string) (auth.Caller, error) {
+    result, err := v.SecurityClient.ValidateAPIKeyWithIdentity(ctx, key)
+    if err != nil {
+        return auth.Caller{}, err
+    }
+    return toCaller(result.UserInfo), nil
+}
+
+func toCaller(user owsec.UserInfo) auth.Caller {
+    return auth.Caller{
+        ID:          user.ID,
+        Name:        user.Name,
+        Email:       user.Email,
+        UserRole:    user.UserRole,
+        Owner:       user.Owner,
+        Suspended:   user.Suspended,
+        BlackListed: user.BlackListed,
+    }
+}
+```
+
+Fiber handlers read the user with `auth.CallerFromContext(c.Context())`. Service methods receiving `c.Context()` can read it with `auth.CallerFromContext(ctx)`. Operations that require a user for audit or idempotency should handle a `false` result before performing a write. Private internal-key authentication provides no user identity.
+
+A bearer-only validator wrapper should forward the token identity method when its underlying validator supports it. Only expose the identity capabilities for credential types the wrapper accepts.
 
 ## Important Notes
 
