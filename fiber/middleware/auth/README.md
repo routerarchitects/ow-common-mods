@@ -57,7 +57,8 @@ Use this middleware for public endpoints with dynamic credential handling:
 
 1. If `X-API-KEY` is present, API-key validation is attempted first.
 2. If API-key validation succeeds, request is allowed immediately and bearer validation is skipped.
-3. If API-key validation fails and `Authorization: Bearer <token>` is present, bearer validation is attempted.
+3. If the API key is rejected and `Authorization: Bearer <token>` is present, the middleware tries the bearer token.
+4. If validation encounters an internal failure or times out, the request ends immediately.
 
 ### Validation Flow
 
@@ -67,7 +68,9 @@ Use this middleware for public endpoints with dynamic credential handling:
    - `Validator.ValidateAPIKey(ctx, apiKey)`
    - `Validator.ValidateToken(ctx, token)`
 
-If validation fails, request is rejected with `401` (or custom `OnValidationError`/`OnUnauthorized`).
+By default, rejected or missing credentials return `401`, validator failures such as an unavailable OWSEC service or missing caller ID return `502`, and validation timeouts return `504`. `OnValidationError` can customize the response for a validator error. `OnUnauthorized` can customize the default credential rejection response.
+
+Validators can report a credential rejection with `apperror.CodeUnauthorized` or `apperror.CodeForbidden`, or a Fiber `401` or `403` error. Existing status-only validators can also continue returning plain errors for rejected credentials. Identity-aware validators should use an explicit rejection error so the middleware can distinguish it from an internal failure.
 
 ### Config
 
