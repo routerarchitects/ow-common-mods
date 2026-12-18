@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
 package auth
 
 import (
@@ -42,6 +46,24 @@ func (v *validatorStub) ValidateAPIKey(ctx context.Context, apiKey string) error
 	return v.apiKeyErr
 }
 
+type tokenIdentityValidatorStub struct {
+	validatorStub
+	validate func(context.Context, string) (Caller, error)
+}
+
+func (v *tokenIdentityValidatorStub) ValidateTokenWithIdentity(ctx context.Context, token string) (Caller, error) {
+	return v.validate(ctx, token)
+}
+
+type apiKeyIdentityValidatorStub struct {
+	*tokenIdentityValidatorStub
+	validateAPIKey func(context.Context, string) (Caller, error)
+}
+
+func (v *apiKeyIdentityValidatorStub) ValidateAPIKeyWithIdentity(ctx context.Context, key string) (Caller, error) {
+	return v.validateAPIKey(ctx, key)
+}
+
 func mustInternalAuth(t *testing.T, cfg InternalAPIKeyConfig) fiber.Handler {
 	t.Helper()
 
@@ -69,7 +91,12 @@ func TestRequireInternalAPIKey_AllowsValidRequest(t *testing.T) {
 	app.Use(mustInternalAuth(t, InternalAPIKeyConfig{
 		ExpectedAPIKey: "secret-key",
 	}))
-	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	app.Get("/", func(c fiber.Ctx) error {
+		if _, ok := CallerFromContext(c.Context()); ok {
+			return errors.New("internal key unexpectedly authenticated a user")
+		}
+		return c.SendString("ok")
+	})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("X-INTERNAL-NAME", "svc-a")
@@ -172,6 +199,59 @@ func TestRequirePublicAuth_AllowsBearerToken(t *testing.T) {
 	}
 }
 
+func TestRequirePublicAuth_PassesBearerCallerInServiceContext(t *testing.T) {
+	type requestKey struct{}
+	want := Caller{ID: "operator-42", Name: "Operator", Email: "operator@example.com", UserRole: "admin"}
+	validator := &tokenIdentityValidatorStub{
+		validatorStub: validatorStub{tokenErr: errors.New("legacy validation must not run")},
+		validate: func(ctx context.Context, token string) (Caller, error) {
+			if token != "valid-token" || ctx.Value(requestKey{}) != "request-123" {
+				return Caller{}, errors.New("unexpected validation input")
+			}
+			if _, ok := ctx.Deadline(); !ok {
+				return Caller{}, errors.New("validation deadline is missing")
+			}
+			return want, nil
+		},
+	}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(context.WithValue(c.Context(), requestKey{}, "request-123"))
+		return c.Next()
+	})
+	app.Use(mustPublicAuth(t, PublicAuthConfig{Validator: validator}))
+	service := func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); ok {
+			return errors.New("service inherited the validation deadline")
+		}
+		if got, ok := CallerFromContext(ctx); !ok || got != want {
+			return errors.New("service did not receive the authenticated caller")
+		}
+		if ctx.Value(requestKey{}) != "request-123" {
+			return errors.New("existing request context was lost")
+		}
+		return nil
+	}
+	app.Get("/", func(c fiber.Ctx) error {
+		if err := service(c.Context()); err != nil {
+			return err
+		}
+		return c.SendStatus(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer valid-token")
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, body)
+	}
+}
+
 func TestRequirePublicAuth_AllowsAPIKey(t *testing.T) {
 	t.Parallel()
 
@@ -180,7 +260,12 @@ func TestRequirePublicAuth_AllowsAPIKey(t *testing.T) {
 	app.Use(mustPublicAuth(t, PublicAuthConfig{
 		Validator: validator,
 	}))
-	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	app.Get("/", func(c fiber.Ctx) error {
+		if _, ok := CallerFromContext(c.Context()); ok {
+			return errors.New("legacy validator unexpectedly authenticated a user identity")
+		}
+		return c.SendString("ok")
+	})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("X-API-KEY", "public-api-key")
@@ -195,6 +280,71 @@ func TestRequirePublicAuth_AllowsAPIKey(t *testing.T) {
 	}
 	if validator.lastAPIKey != "public-api-key" {
 		t.Fatalf("api key = %q, want %q", validator.lastAPIKey, "public-api-key")
+	}
+}
+
+func TestRequirePublicAuth_UsesIdentityOfSuccessfulCredential(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		apiKey     Caller
+		bearer     Caller
+		wantID     string
+		wantStatus int
+	}{
+		{
+			name: "API key wins", apiKey: Caller{ID: "key-owner"}, bearer: Caller{ID: "token-owner"},
+			wantID: "key-owner", wantStatus: http.StatusOK,
+		},
+		{
+			name: "missing key identity falls back to bearer", bearer: Caller{ID: "token-owner"},
+			wantID: "token-owner", wantStatus: http.StatusOK,
+		},
+		{name: "no valid identity", wantStatus: http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			validator := &apiKeyIdentityValidatorStub{
+				tokenIdentityValidatorStub: &tokenIdentityValidatorStub{
+					validate: func(_ context.Context, token string) (Caller, error) {
+						if token != "valid-token" {
+							return Caller{}, errors.New("unexpected bearer token")
+						}
+						return tt.bearer, nil
+					},
+				},
+				validateAPIKey: func(_ context.Context, key string) (Caller, error) {
+					if key != "valid-key" {
+						return Caller{}, errors.New("unexpected API key")
+					}
+					return tt.apiKey, nil
+				},
+			}
+			app := fiber.New()
+			app.Use(mustPublicAuth(t, PublicAuthConfig{Validator: validator}))
+			app.Get("/", func(c fiber.Ctx) error {
+				caller, ok := CallerFromContext(c.Context())
+				if !ok {
+					return errors.New("handler did not receive a caller identity")
+				}
+				return c.SendString(caller.ID)
+			})
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("X-API-KEY", "valid-key")
+			req.Header.Set("Authorization", "Bearer valid-token")
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if tt.wantID != "" {
+				body, _ := io.ReadAll(resp.Body)
+				if string(body) != tt.wantID {
+					t.Fatalf("caller ID = %q, want %q", body, tt.wantID)
+				}
+			}
+		})
 	}
 }
 

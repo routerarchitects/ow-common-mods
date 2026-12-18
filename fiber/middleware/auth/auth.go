@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
 package auth
 
 import (
@@ -37,7 +41,8 @@ type InternalAPIKeyConfig struct {
 }
 
 // PublicAuthValidator validates public auth credentials.
-// Implementations can call another auth service.
+// Implementations can also provide identity through PublicTokenIdentityValidator
+// and PublicAPIKeyIdentityValidator.
 type PublicAuthValidator interface {
 	// ValidateToken validates a bearer token.
 	// The context passed here is derived from fiber.Ctx.Context() and wrapped with ValidationTimeout.
@@ -74,6 +79,7 @@ type PublicAuthConfig struct {
 var (
 	ErrMissingExpectedAPIKey = errors.New("auth: ExpectedAPIKey is required")
 	ErrMissingValidator      = errors.New("auth: Validator is required")
+	errMissingCallerIdentity = errors.New("auth: validation returned no caller ID")
 )
 
 // RequireInternalAPIKey validates internal calls using internal-name and API key headers.
@@ -123,6 +129,30 @@ func RequirePublicAuth(cfg PublicAuthConfig) (fiber.Handler, error) {
 	if validator == nil {
 		return nil, ErrMissingValidator
 	}
+	var validateTokenIdentity, validateAPIKeyIdentity func(context.Context, string) (Caller, error)
+	if tokenValidator, ok := validator.(PublicTokenIdentityValidator); ok {
+		validateTokenIdentity = tokenValidator.ValidateTokenWithIdentity
+	}
+	if apiKeyValidator, ok := validator.(PublicAPIKeyIdentityValidator); ok {
+		validateAPIKeyIdentity = apiKeyValidator.ValidateAPIKeyWithIdentity
+	}
+	validate := func(c fiber.Ctx, credential string, withIdentity func(context.Context, string) (Caller, error), legacy func(context.Context, string) error) error {
+		requestCtx := c.Context()
+		validationCtx, cancel := context.WithTimeout(requestCtx, validationTimeout)
+		defer cancel()
+		if withIdentity == nil {
+			return legacy(validationCtx, credential)
+		}
+		caller, err := withIdentity(validationCtx, credential)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(caller.ID) == "" {
+			return errMissingCallerIdentity
+		}
+		c.SetContext(context.WithValue(requestCtx, callerContextKey{}, caller))
+		return nil
+	}
 	unauthorized := cfg.OnUnauthorized
 	if unauthorized == nil {
 		unauthorized = func(c fiber.Ctx) error {
@@ -135,9 +165,7 @@ func RequirePublicAuth(cfg PublicAuthConfig) (fiber.Handler, error) {
 
 		apiKey := strings.TrimSpace(c.Get(apiKeyHeader))
 		if apiKey != "" {
-			validationCtx, cancel := context.WithTimeout(c.Context(), validationTimeout)
-			err := validator.ValidateAPIKey(validationCtx, apiKey)
-			cancel()
+			err := validate(c, apiKey, validateAPIKeyIdentity, validator.ValidateAPIKey)
 			if err == nil {
 				return c.Next()
 			} else {
@@ -149,9 +177,7 @@ func RequirePublicAuth(cfg PublicAuthConfig) (fiber.Handler, error) {
 		if authHeader != "" {
 			token, ok := extractBearerToken(authHeader, bearerPrefix)
 			if ok && token != "" {
-				validationCtx, cancel := context.WithTimeout(c.Context(), validationTimeout)
-				err := validator.ValidateToken(validationCtx, token)
-				cancel()
+				err := validate(c, token, validateTokenIdentity, validator.ValidateToken)
 				if err == nil {
 					return c.Next()
 				} else {

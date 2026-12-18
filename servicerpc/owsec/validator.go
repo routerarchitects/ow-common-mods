@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
 package owsec
 
 import (
@@ -30,9 +34,19 @@ func NewSecurityClient(deps *common.ServiceRPCBase) (*SecurityClient, error) {
 // security service's /api/v1/validateToken endpoint.
 // Caller must pass ctx with timeout/deadline.
 func (s *SecurityClient) ValidateToken(ctx context.Context, rawToken string) error {
+	_, err := s.validateToken(ctx, rawToken, false)
+	return err
+}
+
+// ValidateTokenWithIdentity validates a regular token and returns its account identity.
+func (s *SecurityClient) ValidateTokenWithIdentity(ctx context.Context, rawToken string) (*AuthIdentity, error) {
+	return s.validateToken(ctx, rawToken, true)
+}
+
+func (s *SecurityClient) validateToken(ctx context.Context, rawToken string, withIdentity bool) (*AuthIdentity, error) {
 	token := strings.TrimSpace(rawToken)
 	if token == "" {
-		return apperror.New(apperror.CodeUnauthorized, "unauthorized")
+		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
 	tokenResp, tokenErr := s.deps.Send(ctx, http.MethodGet, "/api/v1/validateToken?token="+url.QueryEscape(token), nil, serviceName)
@@ -42,22 +56,25 @@ func (s *SecurityClient) ValidateToken(ctx context.Context, rawToken string) err
 
 	if tokenErr != nil {
 		s.deps.Logger().With("service", serviceName, "operation", "validateToken").Error("validation request failed")
-		return tokenErr
+		return nil, tokenErr
 	}
 
 	if tokenResp == nil {
-		return apperror.New(apperror.CodeInternal, "token validation response is empty")
+		return nil, apperror.New(apperror.CodeInternal, "token validation response is empty")
 	}
 
 	if tokenResp.StatusCode() == http.StatusOK {
-		return nil
+		if withIdentity {
+			return decodeIdentity(tokenResp.Body())
+		}
+		return nil, nil
 	}
 
 	if isInvalidTokenStatus(tokenResp.StatusCode()) {
-		return apperror.New(apperror.CodeUnauthorized, "unauthorized")
+		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
-	return apperror.New(apperror.CodeInternal, fmt.Sprintf("token validation failed (token=%d)", tokenResp.StatusCode()))
+	return nil, apperror.New(apperror.CodeInternal, fmt.Sprintf("token validation failed (token=%d)", tokenResp.StatusCode()))
 }
 
 func isInvalidTokenStatus(status int) bool {
@@ -65,35 +82,48 @@ func isInvalidTokenStatus(status int) bool {
 }
 
 func (s *SecurityClient) ValidateAPIKey(ctx context.Context, apiKey string) error {
+	_, err := s.validateAPIKey(ctx, apiKey, false)
+	return err
+}
+
+// ValidateAPIKeyWithIdentity validates a public API key and returns its owner's identity.
+func (s *SecurityClient) ValidateAPIKeyWithIdentity(ctx context.Context, apiKey string) (*AuthIdentity, error) {
+	return s.validateAPIKey(ctx, apiKey, true)
+}
+
+func (s *SecurityClient) validateAPIKey(ctx context.Context, apiKey string, withIdentity bool) (*AuthIdentity, error) {
 	trimmedAPIKey := strings.TrimSpace(apiKey)
 	if trimmedAPIKey == "" {
-		return apperror.New(apperror.CodeUnauthorized, "unauthorized")
+		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
-	resp, err := s.deps.Send(ctx, http.MethodGet, "/api/v1/validateAPIKey?apiKey="+url.QueryEscape(trimmedAPIKey), nil, serviceName)
+	resp, err := s.deps.Send(ctx, http.MethodGet, "/api/v1/validateApiKey?apikey="+url.QueryEscape(trimmedAPIKey), nil, serviceName)
 	if resp != nil {
 		defer resp.Close()
 	}
 
 	if err != nil {
 		s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey").Error("validation request failed")
-		return err
+		return nil, err
 	}
 
 	if resp == nil {
 		s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey").Error("validation response is empty")
-		return apperror.New(apperror.CodeInternal, "api key validation response is empty")
+		return nil, apperror.New(apperror.CodeInternal, "api key validation response is empty")
 	}
 
 	if resp.StatusCode() == http.StatusOK {
-		return nil
+		if withIdentity {
+			return decodeIdentity(resp.Body())
+		}
+		return nil, nil
 	}
 
 	if isInvalidTokenStatus(resp.StatusCode()) {
 		s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey", "status", resp.StatusCode()).Error("api key validation failed")
-		return apperror.New(apperror.CodeUnauthorized, "unauthorized")
+		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
 	s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey", "status", resp.StatusCode()).Error("api key validation failed")
-	return apperror.New(apperror.CodeInternal, fmt.Sprintf("api key validation failed (status=%d)", resp.StatusCode()))
+	return nil, apperror.New(apperror.CodeInternal, fmt.Sprintf("api key validation failed (status=%d)", resp.StatusCode()))
 }
