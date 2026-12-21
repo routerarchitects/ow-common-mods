@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/gofiber/fiber/v3 v3.1.0
 	github.com/google/uuid v1.6.0
+	github.com/routerarchitects/ow-common-mods/fiber/middleware v0.2.0
 	github.com/routerarchitects/ow-common-mods/servicediscovery v0.2.0
 	github.com/routerarchitects/ra-common-mods/apperror v0.2.0
 )

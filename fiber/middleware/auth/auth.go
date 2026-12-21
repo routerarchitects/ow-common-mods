@@ -1,14 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0 OR LicenseRef-Commercial
+// Copyright (c) 2025 Infernet Systems Pvt Ltd
+// Portions copyright (c) Telecom Infra Project (TIP), BSD-3-Clause
+
 package auth
 
 import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/routerarchitects/ra-common-mods/apperror"
 )
 
 const (
@@ -36,15 +42,15 @@ type InternalAPIKeyConfig struct {
 	OnUnauthorized func(c fiber.Ctx) error
 }
 
-// PublicAuthValidator validates public auth credentials.
-// Implementations can call another auth service.
+// PublicAuthValidator returns the authenticated caller for each credential.
+// Credential rejections must use an unauthorized or forbidden error code.
 type PublicAuthValidator interface {
 	// ValidateToken validates a bearer token.
 	// The context passed here is derived from fiber.Ctx.Context() and wrapped with ValidationTimeout.
-	ValidateToken(ctx context.Context, token string) error
+	ValidateToken(ctx context.Context, token string) (Caller, error)
 	// ValidateAPIKey validates an API key.
 	// The context passed here is derived from fiber.Ctx.Context() and wrapped with ValidationTimeout.
-	ValidateAPIKey(ctx context.Context, apiKey string) error
+	ValidateAPIKey(ctx context.Context, apiKey string) (Caller, error)
 }
 
 // PublicAuthConfig configures public auth middleware.
@@ -58,6 +64,8 @@ type PublicAuthConfig struct {
 	// APIKeyHeader is the header that carries API key credentials.
 	// Defaults to X-API-KEY.
 	APIKeyHeader string
+	// BearerOnly restricts validation to bearer tokens.
+	BearerOnly bool
 	// ValidationTimeout bounds each credential validation call.
 	// Defaults to 5 seconds when unset or invalid.
 	ValidationTimeout time.Duration
@@ -67,13 +75,15 @@ type PublicAuthConfig struct {
 	// Defaults to StatusUnauthorized.
 	OnUnauthorized func(c fiber.Ctx) error
 	// OnValidationError can map validator errors to custom responses.
-	// If unset, any validator error returns unauthorized.
+	// The default handles credential rejection as unauthorized, validation
+	// timeouts as gateway timeout, and other validation failures as bad gateway.
 	OnValidationError func(c fiber.Ctx, err error) error
 }
 
 var (
 	ErrMissingExpectedAPIKey = errors.New("auth: ExpectedAPIKey is required")
 	ErrMissingValidator      = errors.New("auth: Validator is required")
+	errMissingCallerIdentity = errors.New("auth: validation returned no caller ID")
 )
 
 // RequireInternalAPIKey validates internal calls using internal-name and API key headers.
@@ -123,48 +133,106 @@ func RequirePublicAuth(cfg PublicAuthConfig) (fiber.Handler, error) {
 	if validator == nil {
 		return nil, ErrMissingValidator
 	}
+	validate := func(c fiber.Ctx, credential string, check func(context.Context, string) (Caller, error)) error {
+		requestCtx := c.Context()
+		validationCtx, cancel := context.WithTimeout(requestCtx, validationTimeout)
+		defer cancel()
+		caller, err := check(validationCtx, credential)
+		if contextErr := validationCtx.Err(); contextErr != nil && !errors.Is(err, contextErr) {
+			return contextErr
+		}
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(caller.ID) == "" {
+			return errMissingCallerIdentity
+		}
+		c.SetContext(context.WithValue(requestCtx, callerContextKey{}, caller))
+		return nil
+	}
 	unauthorized := cfg.OnUnauthorized
 	if unauthorized == nil {
 		unauthorized = func(c fiber.Ctx) error {
 			return c.SendStatus(http.StatusUnauthorized)
 		}
 	}
+	validationFailed := func(c fiber.Ctx, err error, status int) error {
+		if err != nil && cfg.OnValidationError != nil {
+			return cfg.OnValidationError(c, err)
+		}
+		if status == http.StatusUnauthorized {
+			return unauthorized(c)
+		}
+		return c.SendStatus(status)
+	}
 
 	return func(c fiber.Ctx) error {
 		var validationErr error
 
-		apiKey := strings.TrimSpace(c.Get(apiKeyHeader))
-		if apiKey != "" {
-			validationCtx, cancel := context.WithTimeout(c.Context(), validationTimeout)
-			err := validator.ValidateAPIKey(validationCtx, apiKey)
-			cancel()
+		if apiKey := strings.TrimSpace(c.Get(apiKeyHeader)); !cfg.BearerOnly && apiKey != "" {
+			err := validate(c, apiKey, validator.ValidateAPIKey)
 			if err == nil {
 				return c.Next()
-			} else {
-				validationErr = errors.Join(validationErr, err)
 			}
+			if status := validationErrorStatus(err); status != http.StatusUnauthorized {
+				return validationFailed(c, err, status)
+			}
+			validationErr = err
 		}
 
 		authHeader := strings.TrimSpace(c.Get(authorizationHeader))
 		if authHeader != "" {
 			token, ok := extractBearerToken(authHeader, bearerPrefix)
 			if ok && token != "" {
-				validationCtx, cancel := context.WithTimeout(c.Context(), validationTimeout)
-				err := validator.ValidateToken(validationCtx, token)
-				cancel()
+				err := validate(c, token, validator.ValidateToken)
 				if err == nil {
 					return c.Next()
-				} else {
-					validationErr = errors.Join(validationErr, err)
 				}
+				if status := validationErrorStatus(err); status != http.StatusUnauthorized {
+					return validationFailed(c, err, status)
+				}
+				validationErr = errors.Join(validationErr, err)
 			}
 		}
 
-		if validationErr != nil && cfg.OnValidationError != nil {
-			return cfg.OnValidationError(c, validationErr)
-		}
-		return unauthorized(c)
+		return validationFailed(c, validationErr, http.StatusUnauthorized)
 	}, nil
+}
+
+func validationErrorStatus(err error) int {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return http.StatusBadGateway
+	}
+	var networkErr net.Error
+	if errors.As(err, &networkErr) && networkErr.Timeout() {
+		return http.StatusGatewayTimeout
+	}
+	switch apperror.CodeOf(err) {
+	case apperror.CodeUnauthorized, apperror.CodeForbidden:
+		return http.StatusUnauthorized
+	case apperror.CodeTimeout:
+		return http.StatusGatewayTimeout
+	case apperror.CodeUnknown:
+		// Check other common validator error types below.
+	default:
+		return http.StatusBadGateway
+	}
+
+	var httpErr *fiber.Error
+	if errors.As(err, &httpErr) {
+		switch httpErr.Code {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return http.StatusUnauthorized
+		case http.StatusGatewayTimeout:
+			return http.StatusGatewayTimeout
+		default:
+			return http.StatusBadGateway
+		}
+	}
+	return http.StatusBadGateway
 }
 
 func secureEqual(a, b string) bool {

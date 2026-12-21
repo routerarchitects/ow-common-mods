@@ -208,11 +208,13 @@ To check database failure handling, use a disposable OWPROV database. Disable ca
 - `GetWifiClientHistoryMACs(ctx, boardID, limit, offset)`
 
 ### Security (`servicerpc/owsec`)
-- `ValidateToken(ctx, rawToken)`
-  - strictly validates regular/administrator tokens by calling:
-  - `GET /api/v1/validateToken?token=...`
-  - returns success if the endpoint returns `200`
-  - rejects subscriber tokens by default (does not call `/api/v1/validateSubToken`)
+
+- `ValidateToken(ctx, rawToken)` validates a regular or administrator token through `GET /api/v1/validateToken?token=...` and returns `(auth.Caller, error)`.
+- `ValidateAPIKey(ctx, apiKey)` validates a public API key through `GET /api/v1/validateApiKey?apikey=...` and returns `(auth.Caller, error)`.
+
+Both methods decode `userInfo` from the validation response and require a nonempty `userInfo.id`. A `404` for a bearer token means rejection. A `404` from the API-key validation endpoint is an internal failure. Pass `SecurityClient` directly to the [Fiber authentication middleware](../fiber/middleware/auth/README.md#owsec-integration).
+
+The ServiceRPC workspace uses the sibling middleware module for checkout tests. For a tagged release, publish `fiber/middleware/v0.2.0` first, then run `GOWORK=off go mod tidy` and test ServiceRPC before tagging it.
 
 ### Analytics input notes
 - `GetWifiClientHistoryMACs(ctx, boardID, limit, offset)` requires:
