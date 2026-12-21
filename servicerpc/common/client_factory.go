@@ -14,7 +14,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/client"
@@ -29,6 +31,11 @@ type ServiceInstance struct {
 
 type ServiceResolver interface {
 	Resolve(serviceName string) (*ServiceInstance, error)
+}
+
+// ServiceInstanceLister is the optional resolver capability used by PinEndpoint.
+type ServiceInstanceLister interface {
+	ListInstances(serviceName string) ([]ServiceInstance, error)
 }
 
 type Response interface {
@@ -62,13 +69,9 @@ func NewDiscoveryResolver(discovery *servicediscovery.Discovery) ServiceResolver
 }
 
 func (r *discoveryResolver) Resolve(serviceName string) (*ServiceInstance, error) {
-	if r.discovery == nil {
-		return nil, apperror.New(apperror.CodeInternal, "service discovery is not configured")
-	}
-
-	store := r.discovery.Store()
-	if store == nil {
-		return nil, apperror.New(apperror.CodeInternal, "service discovery store is not configured")
+	store, err := r.store()
+	if err != nil {
+		return nil, err
 	}
 	instance := store.GetServiceInstances(serviceName)
 	if instance == nil {
@@ -79,6 +82,31 @@ func (r *discoveryResolver) Resolve(serviceName string) (*ServiceInstance, error
 		Key:             instance.Key,
 		PrivateEndPoint: instance.PrivateEndPoint,
 	}, nil
+}
+
+func (r *discoveryResolver) ListInstances(serviceName string) ([]ServiceInstance, error) {
+	store, err := r.store()
+	if err != nil {
+		return nil, err
+	}
+	instances := store.GetAllServiceInstances(serviceName)
+	services := make([]ServiceInstance, len(instances))
+	for i, instance := range instances {
+		services[i] = ServiceInstance{Key: instance.Key, PrivateEndPoint: instance.PrivateEndPoint}
+	}
+	return services, nil
+}
+
+func (r *discoveryResolver) store() (servicediscovery.Store, error) {
+	if r.discovery == nil {
+		return nil, apperror.New(apperror.CodeInternal, "service discovery is not configured")
+	}
+
+	store := r.discovery.Store()
+	if store == nil {
+		return nil, apperror.New(apperror.CodeInternal, "service discovery store is not configured")
+	}
+	return store, nil
 }
 
 type FiberRequester struct {
@@ -201,9 +229,64 @@ func (s *ServiceRPCBase) Pin(serviceName string) (*ServiceRPCBase, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.pinInstance(serviceName, *service), nil
+}
+
+// PinEndpoint pins a discovered private HTTPS endpoint and its associated API
+// key when exactly one instance matches. The resolver must implement
+// ServiceInstanceLister. Only trailing slashes are ignored when comparing the
+// supplied and discovered URLs.
+func (s *ServiceRPCBase) PinEndpoint(ctx context.Context, serviceName, privateEndpoint string) (*ServiceRPCBase, error) {
+	if s == nil {
+		return nil, apperror.New(apperror.CodeInternal, "service rpc base is nil")
+	}
+	if ctx == nil {
+		return nil, apperror.New(apperror.CodeInvalidInput, "context is required")
+	}
+	if strings.TrimSpace(serviceName) == "" {
+		return nil, apperror.New(apperror.CodeInvalidInput, "serviceName is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, privateRequestError(ctx, err)
+	}
+	targetURL := parsePrivateHTTPSURL(privateEndpoint)
+	if targetURL == nil || strings.ContainsFunc(privateEndpoint, unicode.IsSpace) {
+		return nil, apperror.New(apperror.CodeInvalidInput, "private endpoint must be an HTTPS URL without whitespace, credentials, query, or fragment")
+	}
+	if port := targetURL.Port(); port != "" || strings.HasSuffix(targetURL.Host, ":") {
+		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+			return nil, apperror.New(apperror.CodeInvalidInput, "private endpoint port must be between 1 and 65535")
+		}
+	}
+	lister, ok := s.resolver.(ServiceInstanceLister)
+	if !ok {
+		return nil, apperror.New(apperror.CodeInternal, "service resolver does not list instances")
+	}
+	instances, err := lister.ListInstances(serviceName)
+	if err != nil || ctx.Err() != nil {
+		return nil, privateDiscoveryError(ctx, err, true)
+	}
+	endpoint := strings.TrimRight(privateEndpoint, "/")
+	var match *ServiceInstance
+	for _, instance := range instances {
+		if strings.TrimRight(instance.PrivateEndPoint, "/") != endpoint {
+			continue
+		}
+		if match != nil {
+			return nil, apperror.New(apperror.CodeConflict, "private endpoint matches multiple discovered service instances")
+		}
+		match = &instance
+	}
+	if match == nil {
+		return nil, apperror.New(apperror.CodeNotFound, "private endpoint not found in service discovery")
+	}
+	return s.pinInstance(serviceName, *match), nil
+}
+
+func (s *ServiceRPCBase) pinInstance(serviceName string, instance ServiceInstance) *ServiceRPCBase {
 	pinned := *s
-	pinned.resolver = pinnedResolver{serviceName: serviceName, instance: *service}
-	return &pinned, nil
+	pinned.resolver = pinnedResolver{serviceName: serviceName, instance: instance}
+	return &pinned
 }
 
 // Send dispatches a request to the discovered service endpoint.
@@ -314,15 +397,22 @@ func (s *ServiceRPCBase) send(ctx context.Context, method, endpoint string, body
 }
 
 func privateRequestURL(baseURL, endpoint string) (string, error) {
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
-		parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(baseURL, "#") {
+	if parsePrivateHTTPSURL(baseURL) == nil {
 		return "", apperror.New(apperror.CodeInternal, "discovered private endpoint must be an HTTPS URL without credentials, query, or fragment")
 	}
 	if !strings.HasPrefix(endpoint, "/") || strings.HasPrefix(endpoint, "//") {
 		return "", apperror.New(apperror.CodeInvalidInput, "endpoint must be an absolute URL path")
 	}
 	return strings.TrimRight(baseURL, "/") + endpoint, nil
+}
+
+func parsePrivateHTTPSURL(baseURL string) *url.URL {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(baseURL, "#") {
+		return nil
+	}
+	return parsed
 }
 
 func contextCauseError(ctx context.Context, err error) error {
@@ -341,6 +431,10 @@ func contextCauseError(ctx context.Context, err error) error {
 // service clients: timeout/cancellation and internal codes are preserved,
 // while CodeNotFound, CodeInvalidInput, or unknown resolver failures map to CodeInternal.
 func PrivateDiscoveryError(ctx context.Context, err error) error {
+	return privateDiscoveryError(ctx, err, false)
+}
+
+func privateDiscoveryError(ctx context.Context, err error, preserveCause bool) error {
 	if ctx != nil && ctx.Err() != nil {
 		return privateRequestError(ctx, ctx.Err())
 	}
@@ -358,6 +452,9 @@ func PrivateDiscoveryError(ctx context.Context, err error) error {
 		return err
 	}
 	// Reserve CodeNotFound for upstream HTTP 404 responses and CodeInvalidInput for caller validation.
+	if preserveCause {
+		return apperror.Wrap(apperror.CodeInternal, "service discovery failed", err)
+	}
 	return apperror.New(apperror.CodeInternal, fmt.Sprintf("service discovery failed: %s", err.Error()))
 }
 

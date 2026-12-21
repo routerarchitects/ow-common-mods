@@ -10,6 +10,7 @@ import (
 	"github.com/routerarchitects/ow-common-mods/servicediscovery"
 	"github.com/routerarchitects/ow-common-mods/servicerpc/analytics"
 	"github.com/routerarchitects/ow-common-mods/servicerpc/common"
+	"github.com/routerarchitects/ow-common-mods/servicerpc/owgw"
 	"github.com/routerarchitects/ow-common-mods/servicerpc/owprov"
 	"github.com/routerarchitects/ow-common-mods/servicerpc/owsec"
 )
@@ -54,4 +55,9 @@ func (f *ServiceRpc) SecurityClient() (*owsec.SecurityClient, error) {
 // ProvisioningClient constructs the typed OWPROV client.
 func (f *ServiceRpc) ProvisioningClient() (*owprov.ProvisioningClient, error) {
 	return owprov.NewProvisioningClient(f.deps)
+}
+
+// GatewayClient constructs the typed OWGW client.
+func (f *ServiceRpc) GatewayClient() (*owgw.GatewayClient, error) {
+	return owgw.NewGatewayClient(f.deps)
 }
