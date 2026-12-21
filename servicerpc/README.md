@@ -108,7 +108,7 @@ func submitOnlineUpgrade(ctx context.Context, rpc *servicerpc.ServiceRpc, serial
 
 - Set `GatewayEndpoint` to the device's `owgw_endpoint` when the gateway that owns its connection is known. The client requires exactly one match among currently discovered OWGW private HTTPS URLs, ignoring trailing slashes on both sides. An empty value uses standard OWGW discovery. The endpoint stays local to the client and is omitted from the command body.
 - Set `OnlineOnly: true` for immediate dispatch to a connected device. A nonzero `When` then fails validation before the POST. Leave `OnlineOnly` false to use the gateway's legacy scheduling and offline behavior. `When` is a Unix timestamp in seconds and zero requests immediate execution.
-- Leave `KeepRedirector` nil to inherit the gateway default (`true`). Set it to a pointer to `false` to disable that behavior. Pass the firmware artifact in `URI`. OWGW signs the command automatically when required by device policy, so `UpgradeCommandRequest` does not expose `FWsignature`.
+- Leave `KeepRedirector` nil to inherit the gateway default (`true`). Set it to a pointer to `false` to disable that behavior. Pass the firmware artifact in `URI`. Set `FirmwareSignature` when passing a pre-computed `FWsignature` query parameter so OWGW skips its own signing; leave it empty for unrestricted devices or when OWGW signs the command.
 
 | Outcome | How to handle it |
 | --- | --- |

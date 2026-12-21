@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/routerarchitects/ow-common-mods/servicerpc/common"
@@ -53,12 +54,18 @@ func (c *GatewayClient) SendFirmwareUpgradeCommand(ctx context.Context, req Upgr
 	if strings.TrimSpace(req.URI) == "" {
 		return nil, apperror.New(apperror.CodeInvalidInput, "firmware URI is required")
 	}
+	if req.FirmwareSignature != "" && strings.ContainsFunc(req.FirmwareSignature, unicode.IsSpace) {
+		return nil, apperror.New(apperror.CodeInvalidInput, "firmware signature must not contain whitespace")
+	}
 
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
 	path := "/api/v1/device/" + url.PathEscape(req.SerialNumber) + "/upgrade"
+	if req.FirmwareSignature != "" {
+		path += "?FWsignature=" + url.QueryEscape(req.FirmwareSignature)
+	}
 	deps := c.deps
 	if req.GatewayEndpoint != "" {
 		deps, err = c.deps.PinEndpoint(ctx, serviceName, req.GatewayEndpoint)

@@ -476,6 +476,7 @@ func TestGatewayRejectsInvalidUpgradeBeforeDispatch(t *testing.T) {
 		{name: "missing serial number", mutate: func(req *owgw.UpgradeCommandRequest) { req.SerialNumber = "" }},
 		{name: "serial number containing a path", mutate: func(req *owgw.UpgradeCommandRequest) { req.SerialNumber = "../other" }},
 		{name: "missing firmware URI", mutate: func(req *owgw.UpgradeCommandRequest) { req.URI = "" }},
+		{name: "firmware signature with whitespace", mutate: func(req *owgw.UpgradeCommandRequest) { req.FirmwareSignature = "bad sig" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, requests := gatewayResponse(t, http.StatusOK, completedUpgrade)
@@ -489,6 +490,47 @@ func TestGatewayRejectsInvalidUpgradeBeforeDispatch(t *testing.T) {
 			}
 			if got := requests.Load(); got != 0 {
 				t.Fatalf("upgrade requests = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestGatewayPropagatesFirmwareSignatureQueryParameter(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		signature string
+		wantQuery string
+	}{
+		{name: "omitted when empty", signature: "", wantQuery: ""},
+		{name: "encoded in query when set", signature: "sig+/=", wantQuery: "FWsignature=sig%2B%2F%3D"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			var gotBody map[string]any
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.RawQuery
+				if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+					t.Error(err)
+				}
+				fmt.Fprint(w, completedUpgrade)
+			}))
+			defer server.Close()
+
+			client := gatewayClient(t, discoveredOWGW(t, server.URL), server)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			req := upgradeRequest()
+			req.FirmwareSignature = tc.signature
+			result, err := client.SendFirmwareUpgradeCommand(ctx, req)
+			if err != nil || result == nil {
+				t.Fatalf("expected completed upgrade, got %+v, %v", result, err)
+			}
+			if gotQuery != tc.wantQuery {
+				t.Fatalf("RawQuery = %q, want %q", gotQuery, tc.wantQuery)
+			}
+			if _, ok := gotBody["FirmwareSignature"]; ok {
+				t.Fatalf("FirmwareSignature leaked into JSON body: %#v", gotBody)
 			}
 		})
 	}

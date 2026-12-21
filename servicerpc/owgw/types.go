@@ -16,6 +16,8 @@ type UpgradeCommandRequest struct {
 	OnlineOnly bool `json:"onlineOnly,omitempty"`
 	// GatewayEndpoint optionally selects a discovered OWGW private HTTPS URL.
 	GatewayEndpoint string `json:"-"`
+	// FirmwareSignature optionally supplies the pre-computed OWGW FWsignature query parameter.
+	FirmwareSignature string `json:"-"`
 }
 
 // CommandStatus is the status reported by the gateway.
