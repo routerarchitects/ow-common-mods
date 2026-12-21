@@ -368,6 +368,9 @@ func TestGatewayRejectsUnexpectedOnlineOnlyResults(t *testing.T) {
 	}{
 		{name: "pending with UUID", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"pending","executed":0,"errorCode":0}`, uuid: upgradeUUID},
 		{name: "pending without UUID", body: `{"status":"pending"}`},
+		{name: "incomplete failure", body: `{"status":"failed"}`},
+		{name: "online-only failure missing error code", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"failed","executed":1796209331}`, uuid: upgradeUUID},
+		{name: "online-only uncertain zero-code failure", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"failed","executed":1796209331,"errorCode":0}`, uuid: upgradeUUID},
 		{name: "incomplete completion", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea","status":"completed","errorCode":0}`, uuid: upgradeUUID},
 		{name: "completion with malformed UUID", body: `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21eg","status":"completed","executed":1796209331,"errorCode":0}`, uuid: "b0107cb2-8400-4cc8-859a-78f57a4c21eg"},
 		{name: "unknown status", body: `{"status":"scheduled"}`},
@@ -375,16 +378,21 @@ func TestGatewayRejectsUnexpectedOnlineOnlyResults(t *testing.T) {
 		{name: "malformed JSON", body: `<html>unexpected gateway response</html>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, requests := gatewayResponse(t, http.StatusOK, tc.body)
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			result, err := client.SendFirmwareUpgradeCommand(ctx, upgradeRequest())
-			var unexpected *owgw.UnexpectedCommandResultError
-			if result != nil || !errors.As(err, &unexpected) || unexpected.Result.UUID != tc.uuid {
-				t.Fatalf("expected unexpected result with UUID %q, got %+v, %v", tc.uuid, result, err)
-			}
-			if got := requests.Load(); got != 1 {
-				t.Fatalf("upgrade requests = %d, want 1", got)
+			for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
+				if status == http.StatusBadRequest && tc.name != "incomplete failure" {
+					continue
+				}
+				client, requests := gatewayResponse(t, status, tc.body)
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				result, err := client.SendFirmwareUpgradeCommand(ctx, upgradeRequest())
+				var unexpected *owgw.UnexpectedCommandResultError
+				if result != nil || !errors.As(err, &unexpected) || unexpected.Result.UUID != tc.uuid {
+					t.Fatalf("status %d: expected unexpected result with UUID %q, got %+v, %v", status, tc.uuid, result, err)
+				}
+				if got := requests.Load(); got != 1 {
+					t.Fatalf("status %d: upgrade requests = %d, want 1", status, got)
+				}
 			}
 		})
 	}

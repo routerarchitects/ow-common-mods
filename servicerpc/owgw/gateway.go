@@ -95,9 +95,15 @@ func upgradeResult(statusCode int, body []byte, onlineOnly bool) (*CommandRespon
 	if wire.ErrorCode != nil {
 		result.ErrorCode = *wire.ErrorCode
 	}
-	// Legacy gateways can report a failed device reply with HTTP 200 and code zero.
 	if err == nil && result.Status == CommandFailed {
-		return nil, &DeviceCommandError{Result: result}
+		// Legacy gateways can report a failed device reply with HTTP 200 and code zero.
+		if !onlineOnly && validCommandUUID(result.UUID) {
+			return nil, &DeviceCommandError{Result: result}
+		}
+		if onlineOnly && validCommandUUID(result.UUID) && result.Executed > 0 && wire.ErrorCode != nil && result.ErrorCode > 0 {
+			return nil, &DeviceCommandError{Result: result}
+		}
+		return nil, &UnexpectedCommandResultError{Result: result, reason: "incomplete or uncertain device failure response"}
 	}
 	if statusCode == http.StatusBadRequest {
 		return nil, gatewayHTTPError(statusCode, body)
