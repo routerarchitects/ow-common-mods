@@ -107,3 +107,4 @@ Upgrade the authentication middleware and ServiceRPC together. Custom validators
 - `RequirePublicAuth` returns an error if `Validator` is nil.
 - Validator methods receive a timeout-bound context derived from `fiber.Ctx.Context()`.
 - Raw `Authorization: <token>` is rejected; bearer auth requires `Authorization: Bearer <token>`.
+- `CallerFromContext` returns `(Caller{}, false)` when `ctx` is `nil` or no authenticated caller is attached.
