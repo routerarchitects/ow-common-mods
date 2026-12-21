@@ -8,23 +8,13 @@ import "context"
 
 // Caller is the user account authenticated for a public request.
 type Caller struct {
-	ID          string
-	Name        string
-	Email       string
-	UserRole    string
-	Owner       string
-	Suspended   bool
-	BlackListed bool
-}
-
-// PublicTokenIdentityValidator is an optional capability of PublicAuthValidator.
-type PublicTokenIdentityValidator interface {
-	ValidateTokenWithIdentity(ctx context.Context, token string) (Caller, error)
-}
-
-// PublicAPIKeyIdentityValidator is an optional capability of PublicAuthValidator.
-type PublicAPIKeyIdentityValidator interface {
-	ValidateAPIKeyWithIdentity(ctx context.Context, apiKey string) (Caller, error)
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Email       string `json:"email"`
+	UserRole    string `json:"userRole"`
+	Owner       string `json:"owner"`
+	Suspended   bool   `json:"suspended"`
+	BlackListed bool   `json:"blackListed"`
 }
 
 type callerContextKey struct{}

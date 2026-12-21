@@ -27,44 +27,32 @@ type validatorStub struct {
 	lastAPIKeyCtx    context.Context
 	tokenErr         error
 	apiKeyErr        error
-	validateTokenFn  func(ctx context.Context, token string) error
-	validateAPIKeyFn func(ctx context.Context, apiKey string) error
+	validateTokenFn  func(ctx context.Context, token string) (Caller, error)
+	validateAPIKeyFn func(ctx context.Context, apiKey string) (Caller, error)
 }
 
-func (v *validatorStub) ValidateToken(ctx context.Context, token string) error {
+func (v *validatorStub) ValidateToken(ctx context.Context, token string) (Caller, error) {
 	v.lastTokenCtx = ctx
 	v.lastToken = token
 	if v.validateTokenFn != nil {
 		return v.validateTokenFn(ctx, token)
 	}
-	return v.tokenErr
+	if v.tokenErr != nil {
+		return Caller{}, v.tokenErr
+	}
+	return Caller{ID: "test-user"}, nil
 }
 
-func (v *validatorStub) ValidateAPIKey(ctx context.Context, apiKey string) error {
+func (v *validatorStub) ValidateAPIKey(ctx context.Context, apiKey string) (Caller, error) {
 	v.lastAPIKeyCtx = ctx
 	v.lastAPIKey = apiKey
 	if v.validateAPIKeyFn != nil {
 		return v.validateAPIKeyFn(ctx, apiKey)
 	}
-	return v.apiKeyErr
-}
-
-type tokenIdentityValidatorStub struct {
-	validatorStub
-	validate func(context.Context, string) (Caller, error)
-}
-
-func (v *tokenIdentityValidatorStub) ValidateTokenWithIdentity(ctx context.Context, token string) (Caller, error) {
-	return v.validate(ctx, token)
-}
-
-type apiKeyIdentityValidatorStub struct {
-	*tokenIdentityValidatorStub
-	validateAPIKey func(context.Context, string) (Caller, error)
-}
-
-func (v *apiKeyIdentityValidatorStub) ValidateAPIKeyWithIdentity(ctx context.Context, key string) (Caller, error) {
-	return v.validateAPIKey(ctx, key)
+	if v.apiKeyErr != nil {
+		return Caller{}, v.apiKeyErr
+	}
+	return Caller{ID: "test-user"}, nil
 }
 
 func mustInternalAuth(t *testing.T, cfg InternalAPIKeyConfig) fiber.Handler {
@@ -205,9 +193,8 @@ func TestRequirePublicAuth_AllowsBearerToken(t *testing.T) {
 func TestRequirePublicAuth_PassesBearerCallerInServiceContext(t *testing.T) {
 	type requestKey struct{}
 	want := Caller{ID: "operator-42", Name: "Operator", Email: "operator@example.com", UserRole: "admin"}
-	validator := &tokenIdentityValidatorStub{
-		validatorStub: validatorStub{tokenErr: errors.New("legacy validation must not run")},
-		validate: func(ctx context.Context, token string) (Caller, error) {
+	validator := &validatorStub{
+		validateTokenFn: func(ctx context.Context, token string) (Caller, error) {
 			if token != "valid-token" || ctx.Value(requestKey{}) != "request-123" {
 				return Caller{}, errors.New("unexpected validation input")
 			}
@@ -255,6 +242,43 @@ func TestRequirePublicAuth_PassesBearerCallerInServiceContext(t *testing.T) {
 	}
 }
 
+func TestRequirePublicAuth_BearerOnlySkipsAPIKeyValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		bearer     string
+		wantStatus int
+	}{
+		{name: "API key alone", wantStatus: http.StatusUnauthorized},
+		{name: "bearer with API key", bearer: "Bearer valid-token", wantStatus: http.StatusOK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			validator := &validatorStub{validateTokenFn: func(context.Context, string) (Caller, error) {
+				return Caller{ID: "verified-user"}, nil
+			}}
+			app := fiber.New()
+			app.Use(mustPublicAuth(t, PublicAuthConfig{Validator: validator, BearerOnly: true}))
+			app.Get("/", func(c fiber.Ctx) error {
+				caller, ok := CallerFromContext(c.Context())
+				if !ok || caller.ID != "verified-user" {
+					return errors.New("handler did not receive the bearer caller")
+				}
+				return c.SendStatus(http.StatusOK)
+			})
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("X-API-KEY", "valid-key")
+			req.Header.Set("Authorization", tt.bearer)
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tt.wantStatus || validator.lastAPIKey != "" {
+				t.Fatalf("status = %d, API key attempted = %t", resp.StatusCode, validator.lastAPIKey != "")
+			}
+		})
+	}
+}
+
 func TestRequirePublicAuth_AllowsAPIKey(t *testing.T) {
 	t.Parallel()
 
@@ -264,8 +288,8 @@ func TestRequirePublicAuth_AllowsAPIKey(t *testing.T) {
 		Validator: validator,
 	}))
 	app.Get("/", func(c fiber.Ctx) error {
-		if _, ok := CallerFromContext(c.Context()); ok {
-			return errors.New("legacy validator unexpectedly authenticated a user identity")
+		if caller, ok := CallerFromContext(c.Context()); !ok || caller.ID != "test-user" {
+			return errors.New("handler did not receive the API-key caller")
 		}
 		return c.SendString("ok")
 	})
@@ -321,6 +345,10 @@ func TestRequirePublicAuth_ClassifiesIdentityValidationFailures(t *testing.T) {
 			wantStatus: http.StatusBadGateway,
 		},
 		{
+			name: "unclassified error stops validation", apiKeyErr: errors.New("validation failed"),
+			bearer: Caller{ID: "token-owner"}, wantStatus: http.StatusBadGateway,
+		},
+		{
 			name: "API key timeout stops validation", apiKeyErr: timedOut, bearer: Caller{ID: "token-owner"},
 			wantStatus: http.StatusGatewayTimeout,
 		},
@@ -336,17 +364,15 @@ func TestRequirePublicAuth_ClassifiesIdentityValidationFailures(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var bearerCalls, handlerCalls atomic.Int32
-			validator := &apiKeyIdentityValidatorStub{
-				tokenIdentityValidatorStub: &tokenIdentityValidatorStub{
-					validate: func(_ context.Context, token string) (Caller, error) {
-						bearerCalls.Add(1)
-						if token != "valid-token" {
-							return Caller{}, errors.New("unexpected bearer token")
-						}
-						return tt.bearer, tt.bearerErr
-					},
+			validator := &validatorStub{
+				validateTokenFn: func(_ context.Context, token string) (Caller, error) {
+					bearerCalls.Add(1)
+					if token != "valid-token" {
+						return Caller{}, errors.New("unexpected bearer token")
+					}
+					return tt.bearer, tt.bearerErr
 				},
-				validateAPIKey: func(_ context.Context, key string) (Caller, error) {
+				validateAPIKeyFn: func(_ context.Context, key string) (Caller, error) {
 					if key != "valid-key" {
 						return Caller{}, errors.New("unexpected API key")
 					}
@@ -389,25 +415,6 @@ func TestRequirePublicAuth_ClassifiesIdentityValidationFailures(t *testing.T) {
 	}
 }
 
-func TestRequirePublicAuth_StopsAfterLegacyValidatorReportsInternalError(t *testing.T) {
-	validator := &validatorStub{apiKeyErr: apperror.New(apperror.CodeInternal, "OWSEC unavailable")}
-	app := fiber.New()
-	app.Use(mustPublicAuth(t, PublicAuthConfig{Validator: validator}))
-	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(http.StatusOK) })
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-API-KEY", "public-key")
-	req.Header.Set("Authorization", "Bearer valid-token")
-	resp, err := app.Test(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway || validator.lastToken != "" {
-		t.Fatalf("status = %d, bearer attempted = %t, want 502 without fallback", resp.StatusCode, validator.lastToken != "")
-	}
-}
-
 func TestRequirePublicAuth_UsesAPIKeyWhenBothProvidedAndAPIKeySucceeds(t *testing.T) {
 	t.Parallel()
 
@@ -438,7 +445,7 @@ func TestRequirePublicAuth_UsesAPIKeyWhenBothProvidedAndAPIKeySucceeds(t *testin
 func TestRequirePublicAuth_FallsBackToBearerWhenAPIKeyFails(t *testing.T) {
 	t.Parallel()
 
-	validator := &validatorStub{apiKeyErr: errors.New("invalid api key")}
+	validator := &validatorStub{apiKeyErr: apperror.New(apperror.CodeUnauthorized, "invalid api key")}
 	app := fiber.New()
 	app.Use(mustPublicAuth(t, PublicAuthConfig{
 		Validator: validator,
@@ -507,8 +514,8 @@ func TestRequirePublicAuth_RejectsWhenBothCredentialsFail(t *testing.T) {
 	t.Parallel()
 
 	validator := &validatorStub{
-		apiKeyErr: errors.New("invalid api key"),
-		tokenErr:  errors.New("invalid token"),
+		apiKeyErr: apperror.New(apperror.CodeUnauthorized, "invalid api key"),
+		tokenErr:  apperror.New(apperror.CodeUnauthorized, "invalid token"),
 	}
 	app := fiber.New()
 	app.Use(mustPublicAuth(t, PublicAuthConfig{
@@ -534,8 +541,8 @@ func TestRequirePublicAuth_UsesValidationErrorMapper(t *testing.T) {
 	t.Parallel()
 
 	validator := &validatorStub{
-		apiKeyErr: errors.New("invalid api key"),
-		tokenErr:  errors.New("expired token"),
+		apiKeyErr: apperror.New(apperror.CodeUnauthorized, "invalid api key"),
+		tokenErr:  apperror.New(apperror.CodeUnauthorized, "expired token"),
 	}
 	app := fiber.New()
 	app.Use(mustPublicAuth(t, PublicAuthConfig{
@@ -660,9 +667,9 @@ func TestRequirePublicAuth_ValidationTimeoutCancelsValidationCall(t *testing.T) 
 	t.Parallel()
 
 	validator := &validatorStub{
-		validateAPIKeyFn: func(ctx context.Context, _ string) error {
+		validateAPIKeyFn: func(ctx context.Context, _ string) (Caller, error) {
 			<-ctx.Done()
-			return errors.New("transport stopped")
+			return Caller{}, errors.New("transport stopped")
 		},
 	}
 	app := fiber.New()

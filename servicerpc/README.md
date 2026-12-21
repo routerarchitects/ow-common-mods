@@ -209,11 +209,12 @@ To check database failure handling, use a disposable OWPROV database. Disable ca
 
 ### Security (`servicerpc/owsec`)
 
-- `ValidateToken(ctx, rawToken)` validates a regular or administrator token through `GET /api/v1/validateToken?token=...`.
-- `ValidateAPIKey(ctx, apiKey)` validates a public API key through `GET /api/v1/validateApiKey?apikey=...`.
-- `ValidateTokenWithIdentity(ctx, rawToken)` and `ValidateAPIKeyWithIdentity(ctx, apiKey)` return the account's `UserInfo` from the same validation response. They require a nonempty `userInfo.id` and return an internal error if the identity is missing or malformed.
+- `ValidateToken(ctx, rawToken)` validates a regular or administrator token through `GET /api/v1/validateToken?token=...` and returns `(auth.Caller, error)`.
+- `ValidateAPIKey(ctx, apiKey)` validates a public API key through `GET /api/v1/validateApiKey?apikey=...` and returns `(auth.Caller, error)`.
 
-The error-only methods validate using the response status. See the [Fiber authentication middleware](../fiber/middleware/auth/README.md#authenticated-caller) for an example of passing the identity to a handler or service.
+Both methods decode `userInfo` from the validation response and require a nonempty `userInfo.id`. A `404` for a bearer token means rejection. A `404` from the API-key validation endpoint is an internal failure. Pass `SecurityClient` directly to the [Fiber authentication middleware](../fiber/middleware/auth/README.md#owsec-integration).
+
+The ServiceRPC workspace uses the sibling middleware module for checkout tests. For a tagged release, publish `fiber/middleware/v0.2.0` first, then run `GOWORK=off go mod tidy` and test ServiceRPC before tagging it.
 
 ### Analytics input notes
 - `GetWifiClientHistoryMACs(ctx, boardID, limit, offset)` requires:

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/routerarchitects/ow-common-mods/fiber/middleware/auth"
 	"github.com/routerarchitects/ow-common-mods/servicerpc/common"
 	"github.com/routerarchitects/ra-common-mods/apperror"
 )
@@ -21,6 +22,8 @@ type SecurityClient struct {
 	deps *common.ServiceRPCBase
 }
 
+var _ auth.PublicAuthValidator = (*SecurityClient)(nil)
+
 func NewSecurityClient(deps *common.ServiceRPCBase) (*SecurityClient, error) {
 	if deps == nil {
 		return nil, apperror.New(apperror.CodeInternal, "dependencies cannot be nil")
@@ -30,23 +33,12 @@ func NewSecurityClient(deps *common.ServiceRPCBase) (*SecurityClient, error) {
 	}, nil
 }
 
-// ValidateToken validates a regular (non-subscriber) token by calling the
-// security service's /api/v1/validateToken endpoint.
+// ValidateToken validates a regular token and returns its authenticated caller.
 // Caller must pass ctx with timeout/deadline.
-func (s *SecurityClient) ValidateToken(ctx context.Context, rawToken string) error {
-	_, err := s.validateToken(ctx, rawToken, false)
-	return err
-}
-
-// ValidateTokenWithIdentity validates a regular token and returns its account identity.
-func (s *SecurityClient) ValidateTokenWithIdentity(ctx context.Context, rawToken string) (*AuthIdentity, error) {
-	return s.validateToken(ctx, rawToken, true)
-}
-
-func (s *SecurityClient) validateToken(ctx context.Context, rawToken string, withIdentity bool) (*AuthIdentity, error) {
+func (s *SecurityClient) ValidateToken(ctx context.Context, rawToken string) (auth.Caller, error) {
 	token := strings.TrimSpace(rawToken)
 	if token == "" {
-		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
+		return auth.Caller{}, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
 	tokenResp, tokenErr := s.deps.Send(ctx, http.MethodGet, "/api/v1/validateToken?token="+url.QueryEscape(token), nil, serviceName)
@@ -56,45 +48,35 @@ func (s *SecurityClient) validateToken(ctx context.Context, rawToken string, wit
 
 	if tokenErr != nil {
 		s.deps.Logger().With("service", serviceName, "operation", "validateToken").Error("validation request failed")
-		return nil, tokenErr
+		return auth.Caller{}, tokenErr
 	}
 
 	if tokenResp == nil {
-		return nil, apperror.New(apperror.CodeInternal, "token validation response is empty")
+		return auth.Caller{}, apperror.New(apperror.CodeInternal, "token validation response is empty")
 	}
 
-	if tokenResp.StatusCode() == http.StatusOK {
-		if withIdentity {
-			return decodeIdentity(tokenResp.Body())
-		}
-		return nil, nil
+	status := tokenResp.StatusCode()
+	if status == http.StatusOK {
+		return decodeCaller(tokenResp.Body())
 	}
 
-	if isInvalidTokenStatus(tokenResp.StatusCode()) {
-		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
+	if isCredentialRejection(status) || status == http.StatusNotFound {
+		return auth.Caller{}, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
-	return nil, apperror.New(apperror.CodeInternal, fmt.Sprintf("token validation failed (token=%d)", tokenResp.StatusCode()))
+	return auth.Caller{}, apperror.New(apperror.CodeInternal, fmt.Sprintf("token validation failed (status=%d)", status))
 }
 
-func isInvalidTokenStatus(status int) bool {
-	return status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound
+func isCredentialRejection(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden
 }
 
-func (s *SecurityClient) ValidateAPIKey(ctx context.Context, apiKey string) error {
-	_, err := s.validateAPIKey(ctx, apiKey, false)
-	return err
-}
-
-// ValidateAPIKeyWithIdentity validates a public API key and returns its owner's identity.
-func (s *SecurityClient) ValidateAPIKeyWithIdentity(ctx context.Context, apiKey string) (*AuthIdentity, error) {
-	return s.validateAPIKey(ctx, apiKey, true)
-}
-
-func (s *SecurityClient) validateAPIKey(ctx context.Context, apiKey string, withIdentity bool) (*AuthIdentity, error) {
+// ValidateAPIKey validates a public API key and returns its authenticated caller.
+// Caller must pass ctx with timeout/deadline.
+func (s *SecurityClient) ValidateAPIKey(ctx context.Context, apiKey string) (auth.Caller, error) {
 	trimmedAPIKey := strings.TrimSpace(apiKey)
 	if trimmedAPIKey == "" {
-		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
+		return auth.Caller{}, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
 	resp, err := s.deps.Send(ctx, http.MethodGet, "/api/v1/validateApiKey?apikey="+url.QueryEscape(trimmedAPIKey), nil, serviceName)
@@ -104,26 +86,23 @@ func (s *SecurityClient) validateAPIKey(ctx context.Context, apiKey string, with
 
 	if err != nil {
 		s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey").Error("validation request failed")
-		return nil, err
+		return auth.Caller{}, err
 	}
 
 	if resp == nil {
 		s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey").Error("validation response is empty")
-		return nil, apperror.New(apperror.CodeInternal, "api key validation response is empty")
+		return auth.Caller{}, apperror.New(apperror.CodeInternal, "api key validation response is empty")
 	}
 
-	if resp.StatusCode() == http.StatusOK {
-		if withIdentity {
-			return decodeIdentity(resp.Body())
-		}
-		return nil, nil
+	status := resp.StatusCode()
+	if status == http.StatusOK {
+		return decodeCaller(resp.Body())
 	}
 
-	if isInvalidTokenStatus(resp.StatusCode()) {
-		s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey", "status", resp.StatusCode()).Error("api key validation failed")
-		return nil, apperror.New(apperror.CodeUnauthorized, "unauthorized")
+	s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey", "status", status).Error("api key validation failed")
+	if isCredentialRejection(status) {
+		return auth.Caller{}, apperror.New(apperror.CodeUnauthorized, "unauthorized")
 	}
 
-	s.deps.Logger().With("service", serviceName, "operation", "validateAPIKey", "status", resp.StatusCode()).Error("api key validation failed")
-	return nil, apperror.New(apperror.CodeInternal, fmt.Sprintf("api key validation failed (status=%d)", resp.StatusCode()))
+	return auth.Caller{}, apperror.New(apperror.CodeInternal, fmt.Sprintf("api key validation failed (status=%d)", status))
 }
