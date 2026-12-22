@@ -114,7 +114,8 @@ func submitOnlineUpgrade(ctx context.Context, rpc *servicerpc.ServiceRpc, serial
 | --- | --- |
 | `CommandCompleted` (`completed`) | The device acknowledged the command. Track the `UUID` and `Executed` send timestamp in Unix seconds, then verify the installed firmware after reconnect. |
 | `CommandTimedOut` (`timedout`) with nil error | OWGW confirmed the send (`Executed > 0`), and its device acknowledgement window expired while the device may still be downloading/validating. Retain lock/tracking and verify the installed firmware after reconnect before deciding whether to submit again. |
-| `CommandPending` (`pending`) with nil error | OWGW accepted a legacy request for later dispatch. Track it by `UUID`. |
+| `CommandPending` (`pending`) with `Executed == 0` | OWGW queued a legacy request for later dispatch. Track it by `UUID`. |
+| `CommandPending` (`pending`) with `Executed > 0` | OWGW sent a legacy upgrade and the acknowledgement window expired. Keep the device lock and verify the installed firmware after reconnect, as for `CommandTimedOut`. |
 | `*owgw.UnexpectedCommandResultError` | Use `errors.As` to inspect `Result`. A `pending` response to an online-only request means the command may already be queued. A `timedout` or online-only `failed` response without a UUID, positive send timestamp, or explicit expected error code (`0` for `timedout`, nonzero for `failed`) leaves delivery or rejection unconfirmed—reconcile device state before retrying. |
 | `owgw.ErrDeviceNotConnected` | Check with `errors.Is`. OWGW could not confirm a send to the device, including a disconnect during the send. |
 | `owgw.ErrDeviceIsAlreadyBusy` | Check with `errors.Is`. The gateway's `ErrorDescription` can include the conflicting command's UUID. |

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -316,16 +317,32 @@ func TestGatewaySchedulesLegacyUpgradeWithDelegatedIdentity(t *testing.T) {
 }
 
 func TestGatewayReturnsConfirmedSendWhenAcknowledgementTimesOut(t *testing.T) {
-	client, requests := gatewayResponse(t, http.StatusOK, `{"UUID":"b0107cb2-8400-4cc8-859a-78f57a4c21ea",
-		"status":"timedout","executed":1796209331,"errorCode":0,"errorText":""}`)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	result, err := client.SendFirmwareUpgradeCommand(ctx, upgradeRequest())
-	if err != nil || result == nil || result.Status != owgw.CommandTimedOut || result.UUID != upgradeUUID || result.Executed != 1796209331 || result.ErrorCode != 0 {
-		t.Fatalf("expected confirmed send with acknowledgement timeout, got %+v, %v", result, err)
-	}
-	if got := requests.Load(); got != 1 {
-		t.Fatalf("upgrade requests = %d, want 1", got)
+	for _, tc := range []struct {
+		name       string
+		onlineOnly bool
+		status     owgw.CommandStatus
+	}{
+		{name: "legacy", status: owgw.CommandPending},
+		{name: "online only", onlineOnly: true, status: owgw.CommandTimedOut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"UUID":%q,"status":%q,"executed":1796209331,"errorCode":0}`,
+				upgradeUUID, tc.status)
+			client, requests := gatewayResponse(t, http.StatusOK, body)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := upgradeRequest()
+			req.OnlineOnly = tc.onlineOnly
+
+			result, err := client.SendFirmwareUpgradeCommand(ctx, req)
+			if err != nil || result == nil || result.Status != tc.status || result.UUID != upgradeUUID ||
+				result.Executed != 1796209331 || result.ErrorCode != 0 {
+				t.Fatalf("expected confirmed send with acknowledgement timeout, got %+v, %v", result, err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("upgrade requests = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -442,6 +459,7 @@ func TestGatewayPreservesFailedDeviceCommands(t *testing.T) {
 		text   string
 	}{
 		{name: "rejected upgrade", status: http.StatusBadRequest, code: 9223372036854775813, text: "Failed to validate image"},
+		{name: "maximum unsigned error code", status: http.StatusBadRequest, code: math.MaxUint64, text: "Device rejected the upgrade"},
 		{name: "invalid device reply", status: http.StatusBadRequest, code: 1, text: "Invalid upgrade acknowledgement"},
 		{name: "invalid legacy device reply", status: http.StatusOK, legacy: true},
 	} {
